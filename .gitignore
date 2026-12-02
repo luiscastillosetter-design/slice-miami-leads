@@ -1,0 +1,9 @@
+.venv/
+.browser_profile/
+.env
+*.cookies*
+cookies*.json
+state.db
+__pycache__/
+output/*
+!output/.gitkeep

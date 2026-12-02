@@ -1,0 +1,8 @@
+playwright
+rapidfuzz
+phonenumbers
+httpx
+beautifulsoup4
+lxml
+tenacity
+python-dotenv

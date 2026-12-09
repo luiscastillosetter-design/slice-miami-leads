@@ -13,3 +13,6 @@ output/*
 !output/.gitkeep
 .vercel/
 node_modules/
+
+.vercel
+.env*

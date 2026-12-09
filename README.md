@@ -5,7 +5,7 @@ Pipeline para calificar restaurantes de Miami como leads: Google Maps -> Instagr
 ## Setup
 ```
 python -m venv .venv && .venv\Scripts\activate
-pip install -r requirements.txt && playwright install chromium
+pip install -r requirements-pipeline.txt && playwright install chromium
 copy .env.example .env
 ```
 

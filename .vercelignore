@@ -1,0 +1,17 @@
+.venv
+.browser_profile
+data
+output
+tools
+state.db
+state.db.bak*
+*.bak*
+README.md
+ABRIR_CRM.bat
+page.html
+temp_page.html
+temp_script.js
+server.log
+check_render.js
+verify_render.js
+src

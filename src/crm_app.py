@@ -277,6 +277,9 @@ class H(BaseHTTPRequestHandler):
             self._send(PAGE, "text/html; charset=utf-8")
         elif self.path == "/api/leads":
             self._send(json.dumps(payload(), ensure_ascii=False))
+        elif self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
         else:
             self._send("{}", code=404)
 
@@ -297,7 +300,7 @@ class H(BaseHTTPRequestHandler):
                     d.get("horario", "").strip(),
                     d.get("notas", "").strip()
                 )
-                return self._send(json.dumps(result))
+                return self._send(json.dumps(result, ensure_ascii=False))
             elif self.path == "/api/whatsapp_opcion":
                 result = whatsapp_opcion(d.get("id", ""), d.get("opcion", ""))
                 return self._send(json.dumps(result))
@@ -362,9 +365,9 @@ function showNewModal(){$('modal').classList.add('show');}
 function closeNewModal(){$('modal').classList.remove('show');['nm','tel','dir','contact','hrs','src','note'].forEach(id=>$(id).value='');$('src').value='Manual';}
 function showWASelector(leadId){waLead=leadId;$('wa-selector').classList.add('show');}
 function closeWASelector(){$('wa-selector').classList.remove('show');waLead=null;}
-async function createNew(){const n=$(nm).value.trim();const t=$(tel).value.trim();if(!n||!t){toast('⚠ Nombre y teléfono son obligatorios');return;}
- const r=await fetch('/api/leads/nuevo',{method:'POST',body:JSON.stringify({nombre:n,telefono:t,direccion:$(dir).value.trim(),contacto:$(contact).value.trim(),horario:$(hrs).value.trim(),origen:$(src).value,notas:$(note).value.trim()})});
- if(!r.ok){toast('✖ Error al crear');return;}const j=await r.json();if(j.ok){toast('✔ Restaurante creado: '+j.nombre);closeNewModal();load();}else{toast('✖ '+j.error);}}
+async function createNew(){const n=$('nm').value.trim();const t=$('tel').value.trim();if(!n||!t){toast('⚠ Nombre y teléfono son obligatorios');return;}
+ try{const r=await fetch('/api/leads/nuevo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nombre:n,telefono:t,direccion:$('dir').value.trim(),contacto:$('contact').value.trim(),horario:$('hrs').value.trim(),origen:$('src').value,notas:$('note').value.trim()})});
+ if(!r.ok){const err=await r.text();console.error('Error HTTP '+r.status,err);toast('✖ Error '+r.status+': '+err);return;}const j=await r.json();if(j.ok){toast('✔ Restaurante creado: '+j.nombre);closeNewModal();load();}else{toast('✖ '+j.error);}}catch(e){console.error('Exception:',e);toast('✖ Excepción: '+e.message);}}
 async function sendWAMsg(opt){if(!waLead){toast('Error: lead no encontrado');return;}
  const r=await fetch('/api/whatsapp_opcion',{method:'POST',body:JSON.stringify({id:waLead,opcion:opt})});
  if(!r.ok){toast('✖ Error');closeWASelector();return;}const j=await r.json();if(!j.ok){toast('✖ '+j.error);closeWASelector();return;}
@@ -384,13 +387,13 @@ function render(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCa
  <div style="font-size:16px;font-weight:700;color:#0a5;margin:6px 0">${esc(x.tel)||'SIN TELÉFONO'}</div>
  ${x.origen=='Territorio Pizzerías'||x.contacto||x.horario||x.fecha_cita?visita(x):''}
  <div class="meta">${esc(x.dir)} · ⭐${esc(x.rating)} (${esc(x.resenas)}) · ${esc(x.notas_lead)}${x.web?' · <a target=_blank href="'+esc(x.web)+'">web</a>':''}${x.ig?' · IG '+esc(x.ig):''} · <a target=_blank href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(x.nombre+' '+x.dir)}">mapa</a></div>
- <div class="grid"><div><label>Estado</label><select data-k=estado>${E.map(s=>\`<option \${s==x.estado?'selected':''}>\\${s}</option>\`).join('')}</select></div>
+ <div class="grid"><div><label>Estado</label><select data-k=estado>${E.map(s=>`<option ${s==x.estado?'selected':''}>${s}</option>`).join('')}</select></div>
  <div><label>Contacto / encargado</label><input data-k=contacto value="${esc(x.contacto)}"></div>
  <div><label>Mejor horario</label><input data-k=horario value="${esc(x.horario)}"></div>
  <div><label>Fecha cita Georel</label><input data-k=fecha_cita value="${esc(x.fecha_cita)}" placeholder="ej. Mar 3 pm"><input type="datetime-local" title="Elegir fecha y hora exacta" onchange="pick(${i},this)" style="margin-top:4px"></div>
  <div><label>Idioma</label><label style="font-size:13px;color:#111"><input type="checkbox" style="width:auto" data-k=solo_ingles ${x.solo_ingles=='si'?'checked':''}> Solo en inglés</label></div>
  <div class="n"><label>Notas de llamada</label><textarea data-k=notas>${esc(x.notas)}</textarea></div></div>
- <div class="btns"><button class="sv" onclick="sv(${i})">Guardar</button><button class="cp" onclick="cp(${i})">Copiar ficha</button>${x.tel?'<button class="call" onclick="location.href=\\'tel:+'+tel11+'\\'">📞 Llamar</button><button class="sms" onclick="location.href=\\'sms:+'+tel11+'?body='+encodeURIComponent(\\'Hola! Contacto de Slice Miami.\\')+'\\'">💬 SMS</button>':''}<button class="wa" onclick="showWASelector(\\'${esc(x.id)}\\')">WhatsApp</button><button class="cal" onclick="cal(${i})">Agregar al Calendar</button><span class="msg" id="m${i}"></span></div></div>`;}).join('');}
+ <div class="btns"><button class="sv" onclick="sv(${i})">Guardar</button><button class="cp" onclick="cp(${i})">Copiar ficha</button>${x.tel?`<button class="call" onclick="location.href='tel:+${tel11}'">📞 Llamar</button><button class="sms" onclick="location.href='sms:+${tel11}?body=${encodeURIComponent('Hola! Contacto de Slice Miami.')}'">💬 SMS</button>`:''}<button class="wa" onclick="showWASelector('${esc(x.id)}')">WhatsApp</button><button class="cal" onclick="cal(${i})">Agregar al Calendar</button><span class="msg" id="m${i}"></span></div></div>`;}).join('');}
 function vals(i){const x=D[i];document.querySelectorAll('#c'+i+' [data-k]').forEach(el=>x[el.dataset.k]=el.type=='checkbox'?(el.checked?'si':'no'):el.value);return x;}
 async function sv(i){const x=vals(i);const r=await fetch('/api/save',{method:'POST',body:JSON.stringify({id:x.id,estado:x.estado,contacto:x.contacto,horario:x.horario,fecha_cita:x.fecha_cita,notas:x.notas,solo_ingles:x.solo_ingles})});
  if(r.ok)x.updated_at=Date.now()/1000;

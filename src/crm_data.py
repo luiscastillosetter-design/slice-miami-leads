@@ -17,7 +17,7 @@ ZIP2 = {"33010", "33012", "33013", "33014", "33016", "33018", "33054", "33055", 
 
 
 def parse_addr(addr):
-    m = re.search(r",\s*([^,]+),\s*FL\s*(\d{5})?", addr or "")
+    m = re.search(r",\s*([^,]+),\s*FL\s*(\d{5})?", addr or "") or re.search(r"^\s*([^,]+),\s*FL\s*(\d{5})?", addr or "", re.I)
     return (m.group(1).strip().lower(), m.group(2) or "") if m else ("", "")
 
 

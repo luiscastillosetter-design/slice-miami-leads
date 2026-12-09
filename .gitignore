@@ -1,9 +1,15 @@
 .venv/
 .browser_profile/
 .env
+.env.local
+.env*.local
 *.cookies*
 cookies*.json
 state.db
+state.db.bak*
+*.bak*
 __pycache__/
 output/*
 !output/.gitkeep
+.vercel/
+node_modules/

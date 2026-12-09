@@ -7,3 +7,4 @@ lxml
 tenacity
 python-dotenv
 openpyxl
+supabase

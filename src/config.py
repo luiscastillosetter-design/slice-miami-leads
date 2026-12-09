@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
+load_dotenv(ROOT / ".env.local", override=True)
 
 INPUT_FILE = ROOT / "data" / "restaurants_input.txt"
 OUTPUT_DIR = ROOT / "output"

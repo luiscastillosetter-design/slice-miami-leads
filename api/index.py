@@ -132,8 +132,16 @@ def save(d):
         vals["estado"] = "Por llamar"
     ing = "si" if str(d.get("solo_ingles", "no")).lower() in ("si", "sí", "true", "1") else "no"
     now = time.time()
-    row = {"input_name": d["id"], **vals, "solo_ingles": ing, "ts": now, "updated_at": now}
-    sb.table("slice_crm_gestion").upsert(row, on_conflict="input_name").execute()
+    lead_id = d["id"]
+
+    manual_rows = sb.table("slice_crm_manual_leads").select("id").eq("id", lead_id).execute().data
+    if manual_rows:
+        manual_update = {"estado": vals["estado"], "contacto": vals["contacto"], "horario": vals["horario"],
+                         "notas": vals["notas"], "solo_ingles": ing, "updated_at": now}
+        sb.table("slice_crm_manual_leads").update(manual_update).eq("id", lead_id).execute()
+    else:
+        row = {"input_name": lead_id, **vals, "solo_ingles": ing, "ts": now, "updated_at": now}
+        sb.table("slice_crm_gestion").upsert(row, on_conflict="input_name").execute()
 
 
 def whatsapp_ingles(lead_id):
@@ -353,7 +361,7 @@ async function createNew(){const n=$('nm').value.trim();const t=$('tel').value.t
  if(!r.ok){const err=await r.text();console.error('Error HTTP '+r.status,err);toast('✖ Error '+r.status+': '+err);return;}const j=await r.json();if(j.ok){toast('✔ Restaurante creado: '+j.nombre);closeNewModal();load();}else{toast('✖ '+j.error);}}catch(e){console.error('Exception:',e);toast('✖ Excepción: '+e.message);}}
 async function sendWAMsg(opt){if(!waLead){toast('Error: lead no encontrado');return;}
  const r=await fetch('/api/whatsapp_opcion',{method:'POST',body:JSON.stringify({id:waLead,opcion:opt})});
- if(!r.ok){toast('✖ Error');closeWASelector();return;}const j=await r.json();if(!j.ok){toast('✖ '+j.error);closeWASelector();return;}
+ if(!r.ok){const j=await r.json();toast('✖ '+((j&&j.error)||'Error '+r.status));closeWASelector();return;}const j=await r.json();if(!j.ok){toast('✖ '+j.error);closeWASelector();return;}
  closeWASelector();const p='+'+j.phone;const msg=j.msg;let left=false;const f=()=>left=true;window.addEventListener('blur',f,{once:true});
  location.href='whatsapp://send?phone='+j.phone+'&text='+encodeURIComponent(msg);
  setTimeout(()=>{window.removeEventListener('blur',f);if(!left)window.open('https://wa.me/'+j.phone+'?text='+encodeURIComponent(msg),'_blank');},2000);
@@ -379,8 +387,7 @@ function render(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCa
  <div class="btns"><button class="sv" onclick="sv(${i})">Guardar</button><button class="cp" onclick="cp(${i})">Copiar ficha</button>${x.tel?`<button class="call" onclick="location.href='tel:+${tel11}'">📞 Llamar</button><button class="sms" onclick="location.href='sms:+${tel11}?body=${encodeURIComponent('Hola! Contacto de Slice Miami.')}'">💬 SMS</button>`:''}<button class="wa" onclick="showWASelector('${esc(x.id)}')">WhatsApp</button><button class="cal" onclick="cal(${i})">Agregar al Calendar</button><span class="msg" id="m${i}"></span></div></div>`;}).join('');}
 function vals(i){const x=D[i];document.querySelectorAll('#c'+i+' [data-k]').forEach(el=>x[el.dataset.k]=el.type=='checkbox'?(el.checked?'si':'no'):el.value);return x;}
 async function sv(i){const x=vals(i);const r=await fetch('/api/save',{method:'POST',body:JSON.stringify({id:x.id,estado:x.estado,contacto:x.contacto,horario:x.horario,fecha_cita:x.fecha_cita,notas:x.notas,solo_ingles:x.solo_ingles})});
- if(r.ok)x.updated_at=Date.now()/1000;
- $('m'+i).textContent=r.ok?'✔ Guardado':'✖ Error';$('m'+i).style.color=r.ok?'#2e9e4f':'#c00';setTimeout(()=>$('m'+i).textContent='',2500);}
+ if(r.ok){x.updated_at=Date.now()/1000;$('m'+i).textContent='✔ Guardado';$('m'+i).style.color='#2e9e4f';}else{const j=await r.json();$('m'+i).textContent='✖ '+((j&&j.error)||'Error '+r.status);$('m'+i).style.color='#c00';}setTimeout(()=>$('m'+i).textContent='',2500);}
 async function cp(i){const x=vals(i);const t=[`*${x.nombre}*`,`📞 ${x.tel||'sin teléfono'}`,`📍 ${x.dir}`,`⭐ ${x.rating} (${x.resenas} reseñas)`,
  x.web?`🌐 ${x.web}`:'🌐 sin sitio web propio',x.ig?`📸 ${x.ig}`:'',x.contacto?`👤 Encargado: ${x.contacto}`:'',x.horario?`🕒 Mejor horario: ${x.horario}`:'',
  x.fecha_cita?`📅 Cita Georel: ${x.fecha_cita}`:'',x.solo_ingles=='si'?'🇺🇸 Solo inglés: SÍ (WhatsApp inglés enviado)':'',`Estado: ${x.estado}`,x.notas?`📝 ${x.notas}`:'',`🗺️ ${x.maps}`].filter(Boolean).join('\n');

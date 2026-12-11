@@ -362,7 +362,7 @@ async function load(){const r=await (await fetch('/api/leads')).json();D=r.leads
  [...new Set(D.map(x=>x.zona))].forEach(z=>$('fz').add(new Option(z,z)));E.forEach(e=>$('fe').add(new Option(e,e)));render();}
 function render(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCase();
  const o=$('fo').value;const L=D.filter(x=>{const isMan=x.origen==='Manual';const isTerr=x.origen==='Territorio Pizzerías';const is279=(x.origen||'').includes('279');
- return(!o||(o=='manual')==isMan||(o=='terr')==isTerr||(o=='279')==is279)&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q));});
+ return(!o||(o=='manual'&&isMan)||(o=='terr'&&isTerr)||(o=='279'&&is279))&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q));});
  if(o=='terr'||!o)L.sort((a,b)=>(+(a.origen=='Territorio Pizzerías')-+(b.origen=='Territorio Pizzerías'))||(a.origen=='Territorio Pizzerías'?nivel(a)-nivel(b):0));
  $('cnt').textContent=L.length+' de '+D.length+' leads';
  $('list').innerHTML=L.map(x=>{const i=D.indexOf(x),c=x.zona[0];const telDigits=''.concat(...(x.tel||'').match(/\d/g)||[]);const tel11=(telDigits.length==10?'1':'')+telDigits;return `<div class="card z${c} ${['No interesa','Número malo'].includes(x.estado)?'done':''}" id="c${i}">

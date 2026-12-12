@@ -434,12 +434,23 @@ const NIV={1:'PRIORIDAD 1 · encargado + horario',2:'PRIORIDAD 2',3:'PRIORIDAD 3
 function visita(x){const n=nivel(x);if(x.origen!='Territorio Pizzerías'&&!(x.contacto||x.horario||x.fecha_cita))return '';
  return `<div class="vis v${n}">${x.origen=='Territorio Pizzerías'?'<b>'+NIV[n]+'</b> · ':''}👤 <b>${esc(x.contacto)||'sin encargado'}</b> · 🕒 <b>${esc(x.horario)||'sin horario'}</b> · 📅 <b>${esc(x.fecha_cita)||'sin cita (elige fecha y hora abajo)'}</b></div>`;}
 function pick(i,el){if(!el.value)return;const t=el.value.replace('T',' ');document.querySelector('#c'+i+' [data-k=fecha_cita]').value=t;flash(i,'Fecha puesta: '+t+' · pulsa Guardar y luego Agregar al Calendar',true);}
-async function repT(){const L=D.filter(x=>x.origen=='Territorio Pizzerías'&&nivel(x)<4&&(nivel(x)<3||x.accionable||x.updated_at)).sort((a,b)=>nivel(a)-nivel(b)||a.zona.localeCompare(b.zona)||a.nombre.localeCompare(b.nombre));
- if(!L.length){toast('No hay leads accionables de Territorio Pizzerías (0 copiados).');return;}
- const rows=L.map(x=>{let f='';if(x.updated_at){const d=new Date(x.updated_at*1000);f=d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes());}
-  return [f,x.nombre,x.zona,x.tel,x.dir,x.estado,x.solo_ingles=='si'?'Sí':'No',x.contacto,x.horario,x.fecha_cita,(x.es_dup=='si'?'[DUPLICADO Lista 279] ':'')+x.notas].map(cl).join('\t');}).join('\n');
- try{await navigator.clipboard.writeText(rows)}catch(e){const t=document.createElement('textarea');t.value=rows;document.body.append(t);t.select();document.execCommand('copy');t.remove();}
- toast('✔ '+L.length+' lead(s) de Territorio Pizzerías copiados. Pega con Ctrl+V en Google Sheets.');}
+const ORIGEN_RPT={'Lista 279':x=>(x.origen||'').includes('279'),'Territorio Pizzerías':x=>x.origen=='Territorio Pizzerías',Manual:x=>x.origen==='Manual'};
+function ultimaGestion(x){if(x.origen!='Territorio Pizzerías')return {f:x.updated_at?fmtFecha(x.updated_at):'',n:x.notas};
+ if(Array.isArray(x.historial)&&x.historial.length){const h=x.historial[x.historial.length-1];return {f:h.fecha||h.date||'',n:h.nota||h.notas||h.texto||''};}
+ const ls=String(x.notas||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+ return {f:x.updated_at?fmtFecha(x.updated_at):'',n:ls.length?ls[ls.length-1]:''};}
+function fmtFecha(ts){const d=new Date(ts*1000);return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes());}
+function filtradosActivos(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCase(),o=$('fo').value;
+ return D.filter(x=>{const virgen=x.estado=='Por llamar'&&!x.updated_at&&!String(x.notas||'').trim();
+ return(!o||(o=='manual'&&x.origen==='Manual')||(o=='terr'&&x.origen=='Territorio Pizzerías')||(o=='279'&&(x.origen||'').includes('279')))&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q))&&(e||!virgen);});}
+async function repT(){const L=filtradosActivos().sort((a,b)=>(a.origen||'').localeCompare(b.origen||'')||(b.updated_at||0)-(a.updated_at||0));
+ if(!L.length){toast('No hay leads que coincidan con los filtros activos (0 copiados).');return;}
+ const etiqueta=x=>Object.keys(ORIGEN_RPT).find(k=>ORIGEN_RPT[k](x));
+ const rows=L.map(x=>{const u=ultimaGestion(x);return [etiqueta(x),x.nombre,x.tel,[x.dir,x.zona].filter(Boolean).join(' / '),x.estado,x.contacto,x.horario,x.fecha_cita,u.f,u.n].map(cl).join('\t');});
+ const txt=['Origen','Restaurante','Teléfono','Dirección / Zona','Estado','Contacto / Encargado','Mejor Horario','Fecha Cita Georel','Fecha Último Contacto','Última Nota / Gestión'].join('\t')+'\n'+rows.join('\n');
+ try{await navigator.clipboard.writeText(txt)}catch(e){const t=document.createElement('textarea');t.value=txt;document.body.append(t);t.select();document.execCommand('copy');t.remove();}
+ const c=k=>L.filter(ORIGEN_RPT[k]).length;
+ toast('✔ '+L.length+' copiados · Lista 279: '+c('Lista 279')+' · Territorio Pizzerías: '+c('Territorio Pizzerías')+' · Manual: '+c('Manual')+'. Pega con Ctrl+V en Google Sheets.');}
 const cl=s=>String(s==null?'':s).replace(/[\t\r\n]+/g,' ').replace(/"/g,"'").trim();
 async function rep(){const t0=new Date();t0.setHours(0,0,0,0);const a=t0.getTime(),b=a+864e5;
  const L=D.filter(x=>x.updated_at&&x.updated_at*1000>=a&&x.updated_at*1000<b);

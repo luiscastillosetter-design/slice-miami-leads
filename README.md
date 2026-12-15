@@ -35,3 +35,6 @@ Cola de llamadas: Ctrl+Enter guarda y pasa al siguiente, Alt+N = "No contestó +
 - import_group.py: importa un CSV como grupo (origen) en slice_crm_manual_leads. Dry-run por defecto, --apply para escribir; deduplica por telefono/nombre.
 - flag_junk.py: marca (sin borrar) leads basura/duplicados; dry-run por defecto.
 
+
+Nota: el limite de intentos de login es en memoria por instancia serverless (sin escrituras a Supabase); es de mejor esfuerzo. El CRM local viejo (crm_app.py / ABRIR_CRM.bat) fue eliminado; src/legacy_db.py conserva el esquema SQLite que usan import_territorio.py y migrate_to_supabase.py.
+

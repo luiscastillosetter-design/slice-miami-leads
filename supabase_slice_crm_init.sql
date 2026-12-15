@@ -62,8 +62,12 @@ CREATE TABLE IF NOT EXISTS slice_crm_manual_leads (
     estado         TEXT DEFAULT 'Por llamar',
     solo_ingles    TEXT DEFAULT 'no',
     updated_at     DOUBLE PRECISION,
-    ts             DOUBLE PRECISION
+    ts             DOUBLE PRECISION,
+    fecha_cita     TEXT DEFAULT ''
 );
+
+-- Migracion para tablas ya creadas (aplicada en produccion 2026-12-15)
+ALTER TABLE slice_crm_manual_leads ADD COLUMN IF NOT EXISTS fecha_cita TEXT DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_slice_crm_manual_leads_estado ON slice_crm_manual_leads (estado);
 

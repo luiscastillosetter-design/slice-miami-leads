@@ -252,7 +252,7 @@ def preview(rows, excl, total_hoja=None):
 
 
 def aplicar(rows):
-    from .crm_app import db
+    from .legacy_db import db
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     bak = C.DB_PATH.with_name(f"state.db.bak_{stamp}")
     if C.DB_PATH.exists():

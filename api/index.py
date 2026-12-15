@@ -311,10 +311,11 @@ def payload():
     for m in manual:
         out.append({"id": m["id"], "nombre": m["nombre"], "zona": m.get("zona") or zona_ruta(m.get("direccion")),
                     "score": 0, "prioridad": "", "tel": m.get("telefono"), "dir": m.get("direccion"), "rating": "",
-                    "resenas": "", "web": "", "ig": "", "notas_lead": m.get("notas") or "",
+                    "resenas": "", "web": "", "ig": "", "notas_lead": "",
                     "maps": _maps_url(m["nombre"], m.get("direccion")),
                     "estado": m.get("estado") or "Por llamar", "contacto": m.get("contacto") or "",
-                    "horario": m.get("horario") or "", "fecha_cita": "", "notas": "",
+                    "horario": m.get("horario") or "", "fecha_cita": m.get("fecha_cita") or "",
+                    "notas": m.get("notas") or "",
                     "solo_ingles": m.get("solo_ingles") or "no", "updated_at": m.get("updated_at"),
                     "origen": m.get("origen") or "Manual", "es_dup": "no", "dup_nota": "", "accionable": False,
                     "dup_con_nombre": ""})
@@ -340,7 +341,7 @@ def save(d):
     manual = _is_manual(lead_id)
     if manual:
         upd = {"estado": vals["estado"], "contacto": vals["contacto"], "horario": vals["horario"],
-               "notas": vals["notas"], "solo_ingles": ing, "updated_at": now}
+               "fecha_cita": vals["fecha_cita"], "notas": vals["notas"], "solo_ingles": ing, "updated_at": now}
         _sb().table("slice_crm_manual_leads").update(upd).eq("id", lead_id).execute()
     else:
         upd = {**vals, "solo_ingles": ing, "ts": now, "updated_at": now}

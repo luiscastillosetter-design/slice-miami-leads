@@ -1,9 +1,23 @@
-"""CRM Slice Miami en Vercel Python Serverless, conectado a Supabase en tiempo real.
-Reemplaza crm_app.py (SQLite local) manteniendo las mismas funciones del CRM."""
+"""CRM Slice Miami: funcion serverless (Vercel Python) sobre Supabase.
+Reemplaza crm_app.py (SQLite local) manteniendo las mismas funciones del CRM.
+
+Configuracion (variables de entorno, todas opcionales salvo las 3 primeras):
+  SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY   conexion (solo servidor)
+  CRM_PIN                                   PIN de acceso. Si falta, el CRM queda CERRADO (503)
+  CRM_SESSION_SECRET                        secreto para firmar la cookie (si falta se deriva de la service key)
+  CRM_CALENDAR_AUTHUSER                     cuenta Google para 'Agregar al Calendar' (default luiscastillosetter@gmail.com)
+  CRM_ORIGENES                              lista (separada por comas) de grupos validos, se suma a los default
+  CRM_WA_INGLES / CRM_WA_INFO               plantillas WhatsApp ({nombre}, {saludo})
+  CRM_CACHE_TTL                             segundos de cache de lecturas (default 45)
+  CRM_COOKIE_INSECURE=1                     solo para pruebas locales por http
+"""
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
+import threading
 import time
 import uuid
 from http.cookies import SimpleCookie
@@ -12,12 +26,42 @@ from urllib.parse import quote, parse_qs
 
 from supabase import create_client
 
+log = logging.getLogger("crm")
+logging.basicConfig(level=logging.INFO)
+
 ORIGEN_279 = "Lista 279 (Doral/Miami)"
 ORIGEN_TERR = "Territorio Pizzerías"
+ORIGEN_TAQ = "Taquerías"
 ESTADOS = ["Por llamar", "No contestó", "Recado dejado", "Cita Georel", "No interesa", "Número malo"]
 FIELDS = ["estado", "contacto", "horario", "fecha_cita", "notas"]
 COOKIE_NAME = "crm_auth"
-COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 dias
+SESSION_TTL = 60 * 60 * 24 * 30  # 30 dias, validado en el servidor
+LOGIN_MAX_FAILS = 5              # por IP
+LOGIN_GLOBAL_MAX_FAILS = 40      # todas las IP juntas
+LOGIN_WINDOW = 15 * 60
+PAGE_SIZE = 1000                 # tope de PostgREST por consulta
+
+WA_INGLES_DEFAULT = ("Hi {nombre} team! My colleague Georel, Territory Manager at Slice in Miami, would like to stop "
+                     "by for 2 minutes to say hello to the manager and show how Slice helps boost direct online "
+                     "orders and reduce third-party delivery fees. What day and time would work best for you?")
+WA_INFO_DEFAULT = ("Hola {saludo}, un gusto saludarte. Tal como conversamos por teléfono, te escribo de parte de "
+                   "Georel de Slice: ayudamos a restaurantes independientes aquí en Miami a potenciar sus pedidos "
+                   "online directos y su sistema de caja sin que las apps de delivery les quiten altas comisiones. "
+                   "¿Qué día y hora te queda bien para que Georel pase 5 minuticos a mostrarte cómo funciona, "
+                   "sin compromiso?")
+
+
+def _env_list(name):
+    return [s.strip() for s in os.environ.get(name, "").split(",") if s.strip()]
+
+
+CONFIG = {
+    "calendar_authuser": os.environ.get("CRM_CALENDAR_AUTHUSER") or "luiscastillosetter@gmail.com",
+    "origenes": list(dict.fromkeys(["Manual", ORIGEN_TERR, ORIGEN_279, ORIGEN_TAQ] + _env_list("CRM_ORIGENES"))),
+    "wa_ingles": os.environ.get("CRM_WA_INGLES") or WA_INGLES_DEFAULT,
+    "wa_info": os.environ.get("CRM_WA_INFO") or WA_INFO_DEFAULT,
+    "cache_ttl": int(os.environ.get("CRM_CACHE_TTL") or 45),
+}
 
 CITY1 = {"doral"}
 ZIP1 = {"33172", "33178", "33166", "33122", "33126", "33182"}
@@ -27,21 +71,99 @@ CITY2 = {"medley", "hialeah", "hialeah gardens", "miami lakes", "miami springs",
 ZIP2 = {"33010", "33012", "33013", "33014", "33016", "33018", "33054", "33055", "33142", "33144",
         "33125", "33155", "33165", "33174", "33175", "33184", "33178"}
 ZONA1, ZONA2, ZONA3 = "1 - Doral / Inmediato", "2 - Norte / Oeste Cercano", "3 - Centro / Sur Miami"
+ZONA_NA = "4 - Sin ubicación"
+
+
+class UserError(Exception):
+    """Error de validacion cuyo mensaje es seguro mostrar al cliente."""
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.msg, self.code = msg, code
+
+
+# ---------------------------------------------------------------- Supabase
+_SB = None
 
 
 def _sb():
-    url = os.environ["SUPABASE_URL"]
-    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    return create_client(url, key)
+    global _SB
+    if _SB is None:
+        _SB = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+    return _SB
 
 
+def _fetch_all(table, pk, cols="*"):
+    """Lee TODA la tabla en paginas de PAGE_SIZE (PostgREST corta en 1000 filas por defecto)."""
+    out, start = [], 0
+    while True:
+        rows = _sb().table(table).select(cols).order(pk).range(start, start + PAGE_SIZE - 1).execute().data or []
+        out.extend(rows)
+        if len(rows) < PAGE_SIZE:
+            return out
+        start += PAGE_SIZE
+
+
+# ---------------------------------------------------------------- cache de lecturas
+# Una instancia serverless guarda las 3 tablas en memoria CRM_CACHE_TTL segundos. Las escrituras
+# parchean la copia en memoria (sin releer) e invalidan el payload ya armado.
+_LOCK = threading.Lock()
+_STATE = {"ts": 0.0, "raw": None, "payload": None}
+_MANUAL_IDS = None
+
+
+def _load_raw():
+    global _MANUAL_IDS
+    base = _fetch_all("slice_crm_leads_base", "input_name")
+    gestion = {r["input_name"]: r for r in _fetch_all("slice_crm_gestion", "input_name")}
+    manual = _fetch_all("slice_crm_manual_leads", "id")
+    raw = {"base": base, "gestion": gestion, "manual": manual}
+    with _LOCK:
+        _STATE.update(ts=time.time(), raw=raw, payload=None)
+        _MANUAL_IDS = {m["id"] for m in manual}
+    return raw
+
+
+def _raw(stale_ok=False):
+    with _LOCK:
+        raw, ts = _STATE["raw"], _STATE["ts"]
+    if raw is not None and (stale_ok or time.time() - ts < CONFIG["cache_ttl"]):
+        return raw
+    return _load_raw()
+
+
+def _patch(is_manual, lead_id, fields):
+    with _LOCK:
+        raw = _STATE["raw"]
+        if raw is not None:
+            if is_manual:
+                for r in raw["manual"]:
+                    if r["id"] == lead_id:
+                        r.update(fields)
+                        break
+            else:
+                raw["gestion"].setdefault(lead_id, {"input_name": lead_id}).update(fields)
+        _STATE["payload"] = None
+
+
+def _is_manual(lead_id):
+    """Sin lecturas extra: usa los ids en memoria; si la instancia esta fria, una sola lectura liviana de ids."""
+    global _MANUAL_IDS
+    if _MANUAL_IDS is None:
+        ids = {r["id"] for r in _fetch_all("slice_crm_manual_leads", "id", "id")}
+        with _LOCK:
+            _MANUAL_IDS = ids
+    return lead_id in _MANUAL_IDS
+
+
+# ---------------------------------------------------------------- utilidades
 def parse_addr(addr):
-    import re
     m = re.search(r",\s*([^,]+),\s*FL\s*(\d{5})?", addr or "") or re.search(r"^\s*([^,]+),\s*FL\s*(\d{5})?", addr or "", re.I)
     return (m.group(1).strip().lower(), m.group(2) or "") if m else ("", "")
 
 
 def zona_ruta(addr):
+    if not (addr or "").strip():
+        return ZONA_NA
     city, zp = parse_addr(addr)
     if city in CITY1 or zp in ZIP1:
         return ZONA1
@@ -50,47 +172,121 @@ def zona_ruta(addr):
     return ZONA3
 
 
+def norm_phone(t):
+    """Normaliza a 1XXXXXXXXXX (EE.UU.). Devuelve '' si no es valido."""
+    d = re.sub(r"\D", "", str(t or ""))
+    if len(d) == 10:
+        d = "1" + d
+    return d if (len(d) == 11 and d[0] == "1") else ""
+
+
+def _last10(t):
+    d = re.sub(r"\D", "", str(t or ""))
+    return d[-10:] if len(d) >= 10 else ""
+
+
+def _text(v, n):
+    return str(v if v is not None else "").strip()[:n]
+
+
+# ---------------------------------------------------------------- autenticacion
 def _pin_secret():
     return os.environ.get("CRM_PIN", "")
 
 
-def _cookie_sig(pin):
-    secret = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "crm-fallback-secret")
-    return hmac.new(secret.encode(), pin.encode(), hashlib.sha256).hexdigest()
+def _session_key():
+    s = os.environ.get("CRM_SESSION_SECRET", "")
+    if s:
+        return s.encode()
+    k = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    return hashlib.sha256(b"crm-session-v1|" + k.encode()).digest() if k else b""
+
+
+def _configured():
+    return bool(_pin_secret() and _session_key())
+
+
+def _sign(ts, nonce):
+    # el PIN entra en la firma (nunca viaja en la cookie): cambiar el PIN invalida todas las sesiones
+    return hmac.new(_session_key(), f"{ts}.{nonce}|{_pin_secret()}".encode(), hashlib.sha256).hexdigest()
+
+
+def _make_token():
+    ts, nonce = str(int(time.time())), uuid.uuid4().hex[:16]
+    return f"{ts}.{nonce}.{_sign(ts, nonce)}"
+
+
+def _valid_token(tok):
+    try:
+        ts, nonce, sig = tok.split(".")
+        age = time.time() - int(ts)
+    except Exception:
+        return False
+    if age < 0 or age > SESSION_TTL:
+        return False
+    return hmac.compare_digest(sig.encode(), _sign(ts, nonce).encode())
 
 
 def _is_authed(headers):
-    pin = _pin_secret()
-    if not pin:
-        return True
-    raw = headers.get("Cookie", "")
+    if not _configured():
+        return False  # falla cerrado
     c = SimpleCookie()
-    c.load(raw)
-    if COOKIE_NAME not in c:
+    try:
+        c.load(headers.get("Cookie", ""))
+    except Exception:
         return False
-    return hmac.compare_digest(c[COOKIE_NAME].value, _cookie_sig(pin))
+    return COOKIE_NAME in c and _valid_token(c[COOKIE_NAME].value)
+
+
+_FAILS = {}
+
+
+def _prune(now):
+    for k in list(_FAILS):
+        _FAILS[k] = [t for t in _FAILS[k] if now - t < LOGIN_WINDOW]
+        if not _FAILS[k]:
+            del _FAILS[k]
+
+
+def _locked(ip):
+    now = time.time()
+    _prune(now)
+    return len(_FAILS.get(ip, [])) >= LOGIN_MAX_FAILS or sum(len(v) for v in _FAILS.values()) >= LOGIN_GLOBAL_MAX_FAILS
+
+
+def _fail(ip):
+    _FAILS.setdefault(ip, []).append(time.time())
+
+
+# ---------------------------------------------------------------- datos
+def _gest(gestion, i):
+    e = gestion.get(i) or {}
+    return {"estado": e.get("estado") or "Por llamar", "contacto": e.get("contacto") or "",
+            "horario": e.get("horario") or "", "fecha_cita": e.get("fecha_cita") or "",
+            "notas": e.get("notas") or "", "solo_ingles": e.get("solo_ingles") or "no",
+            "updated_at": e.get("updated_at"), "origen": e.get("origen_lista") or ORIGEN_279,
+            "es_dup": e.get("es_duplicado") or "no", "dup_nota": e.get("dup_nota") or ""}
+
+
+def _maps_url(nombre, direccion):
+    return "https://www.google.com/maps/search/?api=1&query=" + quote(f"{nombre} {direccion or ''}")
 
 
 def payload():
-    sb = _sb()
-    base = sb.table("slice_crm_leads_base").select("*").execute().data
-    gestion = {r["input_name"]: r for r in sb.table("slice_crm_gestion").select("*").execute().data}
-    manual = sb.table("slice_crm_manual_leads").select("*").execute().data
-
+    with _LOCK:
+        cached = _STATE["payload"]
+        fresh = _STATE["raw"] is not None and time.time() - _STATE["ts"] < CONFIG["cache_ttl"]
+    if cached is not None and fresh:
+        return cached
+    raw = _raw()
+    base, gestion, manual = raw["base"], raw["gestion"], raw["manual"]
     en_terr = {r["dup_con"]: r["nombre"] for r in base if r.get("origen") == ORIGEN_TERR and r.get("dup_con")}
     nombres279 = {r["input_name"]: r["nombre"] for r in base if r.get("origen") == ORIGEN_279}
-
-    def gest(i):
-        e = gestion.get(i) or {}
-        return {"estado": e.get("estado") or "Por llamar", "contacto": e.get("contacto") or "",
-                "horario": e.get("horario") or "", "fecha_cita": e.get("fecha_cita") or "",
-                "notas": e.get("notas") or "", "solo_ingles": e.get("solo_ingles") or "no",
-                "updated_at": e.get("updated_at"), "origen": e.get("origen_lista") or ORIGEN_279,
-                "es_dup": e.get("es_duplicado") or "no", "dup_nota": e.get("dup_nota") or ""}
 
     out = []
     for r in base:
         i = r["input_name"]
+        g = _gest(gestion, i)
         if r.get("origen") == ORIGEN_TERR:
             plat = r.get("plataforma")
             n, sr, cc = r.get("intentos") or 0, r.get("sin_respuesta") or 0, r.get("con_contacto") or 0
@@ -100,147 +296,171 @@ def payload():
             out.append({"id": i, "nombre": r["nombre"], "zona": r.get("zona_ruta") or zona_ruta(r.get("direccion")),
                         "score": 0, "prioridad": "", "tel": r.get("telefono"), "dir": r.get("direccion"),
                         "rating": "", "resenas": "", "web": "", "ig": "", "notas_lead": info,
-                        "maps": "https://www.google.com/maps/search/?api=1&query=" + quote(f"{r['nombre']} {r.get('direccion') or ''}"),
+                        "maps": _maps_url(r["nombre"], r.get("direccion")),
                         "accionable": bool(r.get("accionable")), "dup_con_nombre": nombres279.get(r.get("dup_con"), ""),
-                        **gest(i)})
+                        **g, "origen": ORIGEN_TERR})
         else:
-            out.append({"id": i, "nombre": r["nombre"], "zona": r.get("zona_ruta"), "score": r.get("score") or 0,
-                        "prioridad": r.get("prioridad") or "", "tel": r.get("telefono"), "dir": r.get("direccion"),
-                        "rating": r.get("rating") or "", "resenas": r.get("num_resenas") or "", "web": r.get("sitio_web") or "",
-                        "ig": r.get("instagram") or "", "notas_lead": r.get("notas_lead") or "", "maps": r.get("maps_url") or "",
-                        "tambien_terr": en_terr.get(i, ""), **gest(i)})
+            out.append({"id": i, "nombre": r["nombre"], "zona": r.get("zona_ruta") or zona_ruta(r.get("direccion")),
+                        "score": r.get("score") or 0, "prioridad": r.get("prioridad") or "",
+                        "tel": r.get("telefono"), "dir": r.get("direccion"),
+                        "rating": r.get("rating") or "", "resenas": r.get("num_resenas") or "",
+                        "web": r.get("sitio_web") or "", "ig": r.get("instagram") or "",
+                        "notas_lead": r.get("notas_lead") or "", "maps": r.get("maps_url") or "",
+                        "tambien_terr": en_terr.get(i, ""), **g, "origen": r.get("origen") or g["origen"]})
 
     for m in manual:
         out.append({"id": m["id"], "nombre": m["nombre"], "zona": m.get("zona") or zona_ruta(m.get("direccion")),
                     "score": 0, "prioridad": "", "tel": m.get("telefono"), "dir": m.get("direccion"), "rating": "",
                     "resenas": "", "web": "", "ig": "", "notas_lead": m.get("notas") or "",
-                    "maps": "https://www.google.com/maps/search/?api=1&query=" + quote(f"{m['nombre']} {m.get('direccion') or ''}"),
+                    "maps": _maps_url(m["nombre"], m.get("direccion")),
                     "estado": m.get("estado") or "Por llamar", "contacto": m.get("contacto") or "",
                     "horario": m.get("horario") or "", "fecha_cita": "", "notas": "",
                     "solo_ingles": m.get("solo_ingles") or "no", "updated_at": m.get("updated_at"),
                     "origen": m.get("origen") or "Manual", "es_dup": "no", "dup_nota": "", "accionable": False,
                     "dup_con_nombre": ""})
 
-    out.sort(key=lambda x: (x["zona"], x["origen"] == ORIGEN_TERR, -x["score"], x["nombre"]))
-    return {"estados": ESTADOS, "leads": out}
+    out.sort(key=lambda x: (x["zona"] or "", x["origen"] == ORIGEN_TERR, -(x["score"] or 0), x["nombre"] or ""))
+    result = json.dumps({"estados": ESTADOS, "leads": out,
+                         "config": {"calendar_authuser": CONFIG["calendar_authuser"],
+                                    "origenes": CONFIG["origenes"]}}, ensure_ascii=False)
+    with _LOCK:
+        _STATE["payload"] = result
+    return result
 
 
 def save(d):
-    sb = _sb()
+    lead_id = _text(d.get("id"), 200)
+    if not lead_id:
+        raise UserError("Falta el id del lead")
     vals = {k: str(d.get(k, ""))[:2000] for k in FIELDS}
     if vals["estado"] not in ESTADOS:
         vals["estado"] = "Por llamar"
     ing = "si" if str(d.get("solo_ingles", "no")).lower() in ("si", "sí", "true", "1") else "no"
     now = time.time()
-    lead_id = d["id"]
-
-    manual_rows = sb.table("slice_crm_manual_leads").select("id").eq("id", lead_id).execute().data
-    if manual_rows:
-        manual_update = {"estado": vals["estado"], "contacto": vals["contacto"], "horario": vals["horario"],
-                         "notas": vals["notas"], "solo_ingles": ing, "updated_at": now}
-        sb.table("slice_crm_manual_leads").update(manual_update).eq("id", lead_id).execute()
+    manual = _is_manual(lead_id)
+    if manual:
+        upd = {"estado": vals["estado"], "contacto": vals["contacto"], "horario": vals["horario"],
+               "notas": vals["notas"], "solo_ingles": ing, "updated_at": now}
+        _sb().table("slice_crm_manual_leads").update(upd).eq("id", lead_id).execute()
     else:
-        row = {"input_name": lead_id, **vals, "solo_ingles": ing, "ts": now, "updated_at": now}
-        sb.table("slice_crm_gestion").upsert(row, on_conflict="input_name").execute()
+        upd = {**vals, "solo_ingles": ing, "ts": now, "updated_at": now}
+        _sb().table("slice_crm_gestion").upsert({"input_name": lead_id, **upd}, on_conflict="input_name").execute()
+    _patch(manual, lead_id, upd)
+    return {"ok": True, "updated_at": now}
 
 
-def whatsapp_ingles(lead_id):
-    sb = _sb()
+def nuevo_lead_manual(d):
+    nombre = _text(d.get("nombre"), 200)
+    if not nombre:
+        raise UserError("El nombre es obligatorio")
+    tel = norm_phone(d.get("telefono"))
+    if not tel:
+        raise UserError("Teléfono inválido: usa 10 dígitos (ej. 305 123 4567)")
+    origen = _text(d.get("origen") or "Manual", 100)
+    if origen not in CONFIG["origenes"]:
+        raise UserError("Origen no válido")
+    raw = _raw(stale_ok=True)
+    key = _last10(tel)
+    for r in list(raw["base"]) + list(raw["manual"]):
+        if _last10(r.get("telefono")) == key:
+            raise UserError("Ese teléfono ya existe: " + _text(r.get("nombre"), 80), 409)
+    direccion = _text(d.get("direccion"), 300)
     now = time.time()
-    existing = sb.table("slice_crm_gestion").select("estado").eq("input_name", lead_id).execute().data
-    estado_actual = existing[0]["estado"] if existing else None
-    nuevo_estado = "Recado dejado" if (not estado_actual or estado_actual == "Por llamar") else estado_actual
-    row = {"input_name": lead_id, "solo_ingles": "si", "ts": now, "updated_at": now, "estado": nuevo_estado}
-    sb.table("slice_crm_gestion").upsert(row, on_conflict="input_name").execute()
-    return {"ok": True, "estado": nuevo_estado, "solo_ingles": "si", "updated_at": now}
+    row = {"id": uuid.uuid4().hex[:8], "nombre": nombre, "telefono": tel, "direccion": direccion,
+           "zona": zona_ruta(direccion), "contacto": _text(d.get("contacto"), 200),
+           "horario": _text(d.get("horario"), 100), "origen": origen, "notas": _text(d.get("notas"), 1000),
+           "estado": "Por llamar", "solo_ingles": "no", "ts": now, "updated_at": now}
+    _sb().table("slice_crm_manual_leads").insert(row).execute()
+    with _LOCK:
+        if _STATE["raw"] is not None:
+            _STATE["raw"]["manual"].append(row)
+        if _MANUAL_IDS is not None:
+            _MANUAL_IDS.add(row["id"])
+        _STATE["payload"] = None
+    return {"ok": True, "id": row["id"], "nombre": nombre, "zona": row["zona"], "updated_at": now}
 
 
-def nuevo_lead_manual(nombre, telefono, direccion, origen="Manual", contacto="", horario="", notas=""):
-    sb = _sb()
-    zona = zona_ruta(direccion)
-    lead_id = str(uuid.uuid4())[:8]
-    now = time.time()
-    tel_clean = "".join(c for c in str(telefono or "") if c.isdigit())
-    if tel_clean and len(tel_clean) == 10:
-        tel_clean = "1" + tel_clean
-    row = {"id": lead_id, "nombre": str(nombre).strip()[:200], "telefono": tel_clean,
-           "direccion": str(direccion).strip()[:300], "zona": zona, "contacto": str(contacto).strip()[:200],
-           "horario": str(horario).strip()[:100], "origen": str(origen).strip()[:100],
-           "notas": str(notas).strip()[:1000], "estado": "Por llamar", "solo_ingles": "no", "ts": now, "updated_at": now}
-    sb.table("slice_crm_manual_leads").insert(row).execute()
-    return {"ok": True, "id": lead_id, "nombre": nombre, "zona": zona, "updated_at": now}
+def _find_lead(lead_id):
+    raw = _raw(stale_ok=True)
+    for m in raw["manual"]:
+        if m["id"] == lead_id:
+            return {"nombre": m["nombre"], "tel": m.get("telefono"), "manual": True,
+                    "contacto": m.get("contacto") or "", "estado": m.get("estado") or "Por llamar"}
+    for b in raw["base"]:
+        if b["input_name"] == lead_id:
+            g = raw["gestion"].get(lead_id) or {}
+            return {"nombre": b["nombre"], "tel": b.get("telefono"), "manual": False,
+                    "contacto": g.get("contacto") or "", "estado": g.get("estado") or "Por llamar"}
+    return None
+
+
+def _wa_text(tpl, nombre, saludo):
+    return tpl.replace("{nombre}", nombre or "").replace("{saludo}", saludo or "")
 
 
 def whatsapp_opcion(lead_id, opcion):
-    sb = _sb()
+    if opcion not in ("ingles", "info"):
+        raise UserError("Opción inválida")
+    lead = _find_lead(lead_id)
+    if not lead:
+        raise UserError("Lead no encontrado", 404)
+    phone = norm_phone(lead["tel"])
+    if not phone:
+        raise UserError("Teléfono vacío o inválido")
     now = time.time()
-    manual_rows = sb.table("slice_crm_manual_leads").select("nombre,telefono").eq("id", lead_id).execute().data
-    if manual_rows:
-        nombre, tel, is_manual = manual_rows[0]["nombre"], manual_rows[0]["telefono"], True
-    else:
-        base_rows = sb.table("slice_crm_leads_base").select("nombre,telefono").eq("input_name", lead_id).execute().data
-        if not base_rows:
-            return {"ok": False, "error": "Lead no encontrado"}
-        nombre, tel, is_manual = base_rows[0]["nombre"], base_rows[0]["telefono"], False
-
-    tel_digits = "".join(c for c in str(tel or "") if c.isdigit())
-    if not tel_digits:
-        return {"ok": False, "error": "Teléfono vacío"}
-    if len(tel_digits) == 10:
-        tel_digits = "1" + tel_digits
-    elif len(tel_digits) != 11:
-        return {"ok": False, "error": "Teléfono inválido"}
-
     if opcion == "ingles":
-        if is_manual:
-            sb.table("slice_crm_manual_leads").update({"solo_ingles": "si", "updated_at": now, "estado": "Recado dejado"}).eq("id", lead_id).execute()
-        else:
-            existing = sb.table("slice_crm_gestion").select("estado").eq("input_name", lead_id).execute().data
-            estado_actual = existing[0]["estado"] if existing else None
-            nuevo_estado = "Recado dejado" if (not estado_actual or estado_actual == "Por llamar") else estado_actual
-            sb.table("slice_crm_gestion").upsert({"input_name": lead_id, "solo_ingles": "si", "ts": now,
-                                                   "updated_at": now, "estado": nuevo_estado}, on_conflict="input_name").execute()
-        msg = (f"Hi {nombre} team! My colleague Georel is in the Miami area this week visiting local independent "
-               f"restaurants to share how Slice helps boost direct online orders and reduce third-party delivery "
-               f"fees. What day and time would work best this week for him to stop by for 2 minutes to say hello "
-               f"to the manager?")
-        return {"ok": True, "phone": tel_digits, "msg": msg, "estado": "Recado dejado"}
-
-    elif opcion == "info":
-        contacto = ""
-        if is_manual:
-            rows = sb.table("slice_crm_manual_leads").select("contacto").eq("id", lead_id).execute().data
-            if rows:
-                contacto = rows[0].get("contacto") or ""
-            sb.table("slice_crm_manual_leads").update({"updated_at": now}).eq("id", lead_id).execute()
-        else:
-            sb.table("slice_crm_gestion").upsert({"input_name": lead_id, "updated_at": now, "ts": now}, on_conflict="input_name").execute()
-
-        saludo = contacto if contacto else nombre
-        msg = (f"Hola {saludo}, un gusto saludarte. Tal como conversamos por teléfono, te escribo de parte de "
-               f"Georel de Slice: ayudamos a restaurantes independientes aquí en Miami a potenciar sus pedidos "
-               f"online directos y su sistema de caja sin que las apps de delivery les quiten altas comisiones. "
-               f"Como Georel va a estar por Miami esta semana, ¿qué día y hora te queda bien que pase 5 minuticos "
-               f"a mostrarte cómo funciona sin compromiso?")
-        return {"ok": True, "phone": tel_digits, "msg": msg, "estado": "Por llamar"}
-
-    return {"ok": False, "error": "Opción inválida"}
+        estado = "Recado dejado" if lead["estado"] == "Por llamar" else lead["estado"]
+        fields = {"solo_ingles": "si", "estado": estado, "updated_at": now}
+        msg = _wa_text(CONFIG["wa_ingles"], lead["nombre"], lead["nombre"])
+    else:
+        estado = lead["estado"]
+        fields = {"updated_at": now}
+        msg = _wa_text(CONFIG["wa_info"], lead["nombre"], lead["contacto"] or lead["nombre"])
+    if lead["manual"]:
+        _sb().table("slice_crm_manual_leads").update(fields).eq("id", lead_id).execute()
+    else:
+        _sb().table("slice_crm_gestion").upsert({"input_name": lead_id, "ts": now, **fields},
+                                                on_conflict="input_name").execute()
+    _patch(lead["manual"], lead_id, fields)
+    return {"ok": True, "phone": phone, "msg": msg, "estado": estado, "updated_at": now,
+            "solo_ingles": "si" if opcion == "ingles" else None}
 
 
+# ---------------------------------------------------------------- HTTP
 class handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, body, ctype="application/json; charset=utf-8", code=200):
+    def _send(self, body, ctype="application/json; charset=utf-8", code=200, headers=None):
         b = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(b)
 
-    def _login_page(self, error=""):
+    def _err(self, msg, code):
+        self._send(json.dumps({"ok": False, "error": msg}, ensure_ascii=False), code=code)
+
+    def _ip(self):
+        h = self.headers
+        for k in ("x-vercel-forwarded-for", "x-real-ip"):
+            if h.get(k):
+                return h.get(k).split(",")[0].strip()
+        return (h.get("x-forwarded-for") or "").split(",")[0].strip() or self.client_address[0]
+
+    def _same_origin(self):
+        o = self.headers.get("Origin")
+        if not o:
+            return True
+        return re.sub(r"^https?://", "", o).split("/")[0] == (self.headers.get("Host") or "")
+
+    def _login_page(self, error="", code=None):
         err_html = f'<p style="color:#c00;margin:0 0 10px">{error}</p>' if error else ""
         html = f"""<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>Acceso CRM Slice Miami</title>
@@ -250,67 +470,92 @@ class handler(BaseHTTPRequestHandler):
         <input name="pin" type="password" placeholder="PIN de acceso" autofocus style="width:100%;padding:10px;font-size:18px;text-align:center;border:1px solid #ccc;border-radius:6px;margin-bottom:12px">
         <button style="width:100%;padding:10px;background:#1f3864;color:#fff;border:0;border-radius:6px;font-size:15px;font-weight:700">Entrar</button>
         </form></body></html>"""
-        self._send(html, "text/html; charset=utf-8", 401 if error else 200)
+        self._send(html, "text/html; charset=utf-8", code or (401 if error else 200))
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        path = self.path.split("?")[0]
+        if not _configured():
+            log.error("CRM_PIN / secreto de sesion sin configurar: acceso denegado")
+            if path in ("/", "/index.html"):
+                return self._send("<h3>CRM no configurado (falta CRM_PIN).</h3>", "text/html; charset=utf-8", 503)
+            return self._err("No configurado", 503)
+        if path in ("/", "/index.html"):
             if not _is_authed(self.headers):
                 return self._login_page()
             return self._send(PAGE, "text/html; charset=utf-8")
         if not _is_authed(self.headers):
-            return self._send("{}", code=401)
-        if self.path == "/api/leads":
-            self._send(json.dumps(payload(), ensure_ascii=False))
-        elif self.path == "/favicon.ico":
+            return self._err("No autorizado", 401)
+        if path == "/api/leads":
+            try:
+                return self._send(payload())
+            except Exception:
+                log.exception("GET /api/leads fallo")
+                return self._err("Error interno. Intenta de nuevo.", 500)
+        if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
-        else:
-            self._send("{}", code=404)
+            return
+        self._err("No encontrado", 404)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length else b""
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(min(length, 200_000)) if length else b""
+        path = self.path.split("?")[0]
+        if not _configured():
+            log.error("CRM_PIN / secreto de sesion sin configurar: acceso denegado")
+            return self._err("No configurado", 503)
+        if not self._same_origin():
+            return self._err("Origen no permitido", 403)
 
-        if self.path == "/api/login":
-            form = parse_qs(body.decode())
-            pin = (form.get("pin") or [""])[0]
-            real_pin = _pin_secret()
-            if real_pin and pin == real_pin:
+        if path == "/api/login":
+            ip = self._ip()
+            if _locked(ip):
+                return self._login_page("Demasiados intentos. Espera 15 minutos.", 429)
+            pin = (parse_qs(body.decode("utf-8", "ignore")).get("pin") or [""])[0]
+            if hmac.compare_digest(pin.encode(), _pin_secret().encode()):
+                _FAILS.pop(ip, None)
                 cookie = SimpleCookie()
-                cookie[COOKIE_NAME] = _cookie_sig(pin)
+                cookie[COOKIE_NAME] = _make_token()
                 cookie[COOKIE_NAME]["path"] = "/"
-                cookie[COOKIE_NAME]["max-age"] = COOKIE_MAX_AGE
+                cookie[COOKIE_NAME]["max-age"] = SESSION_TTL
                 cookie[COOKIE_NAME]["httponly"] = True
                 cookie[COOKIE_NAME]["samesite"] = "Lax"
-                cookie[COOKIE_NAME]["secure"] = True
+                if os.environ.get("CRM_COOKIE_INSECURE") != "1":
+                    cookie[COOKIE_NAME]["secure"] = True
                 self.send_response(302)
                 self.send_header("Location", "/")
                 self.send_header("Set-Cookie", cookie[COOKIE_NAME].OutputString())
                 self.end_headers()
                 return
+            _fail(ip)
+            log.warning("login fallido desde %s", ip)
+            time.sleep(0.6)
             return self._login_page("PIN incorrecto")
 
         if not _is_authed(self.headers):
-            return self._send("{}", code=401)
-        if self.path not in ("/api/save", "/api/whatsapp", "/api/leads/nuevo", "/api/whatsapp_opcion"):
-            return self._send("{}", code=404)
+            return self._err("No autorizado", 401)
+        if path not in ("/api/save", "/api/whatsapp", "/api/leads/nuevo", "/api/whatsapp_opcion"):
+            return self._err("No encontrado", 404)
         try:
-            d = json.loads(body)
-            if self.path == "/api/whatsapp":
-                return self._send(json.dumps(whatsapp_ingles(d["id"])))
-            elif self.path == "/api/leads/nuevo":
-                result = nuevo_lead_manual(
-                    d.get("nombre", "").strip(), d.get("telefono", "").strip(), d.get("direccion", "").strip(),
-                    d.get("origen", "Manual"), d.get("contacto", "").strip(), d.get("horario", "").strip(),
-                    d.get("notas", "").strip())
-                return self._send(json.dumps(result, ensure_ascii=False))
-            elif self.path == "/api/whatsapp_opcion":
-                result = whatsapp_opcion(d.get("id", ""), d.get("opcion", ""))
-                return self._send(json.dumps(result))
-            save(d)
-            self._send('{"ok":true}')
-        except Exception as e:
-            self._send(json.dumps({"ok": False, "error": str(e)}), code=500)
+            try:
+                d = json.loads(body or b"{}")
+                assert isinstance(d, dict)
+            except Exception:
+                raise UserError("Solicitud inválida")
+            if path == "/api/whatsapp":
+                result = whatsapp_opcion(_text(d.get("id"), 200), "ingles")
+            elif path == "/api/leads/nuevo":
+                result = nuevo_lead_manual(d)
+            elif path == "/api/whatsapp_opcion":
+                result = whatsapp_opcion(_text(d.get("id"), 200), _text(d.get("opcion"), 20))
+            else:
+                result = save(d)
+            self._send(json.dumps(result, ensure_ascii=False))
+        except UserError as e:
+            self._err(e.msg, e.code)
+        except Exception:
+            log.exception("POST %s fallo", path)
+            self._err("Error interno. Intenta de nuevo.", 500)
 
 
 PAGE = r"""<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -328,7 +573,7 @@ header h1{font-size:17px;margin:0 10px 0 0}header select,header input{padding:7p
 .wa{background:#128c7e;color:#fff}.call{background:#0066cc;color:#fff}.sms{background:#ff9500;color:#fff}.cal{background:#4285f4;color:#fff}.rep{background:#f59e0b;color:#111}.bt{background:#7c3aed;color:#fff;border-radius:4px;padding:1px 8px;font-size:11px;font-weight:700}.b279{background:#e5e7eb;color:#374151;border-radius:4px;padding:1px 8px;font-size:11px;font-weight:700}.bd{background:#dc2626;color:#fff;border-radius:4px;padding:1px 8px;font-size:11px;font-weight:700}.vis{margin:6px 0;padding:6px 10px;border-radius:6px;background:#eef2ff;font-size:13px}.vis.v1{background:#dcfce7;border:1px solid #16a34a}.vis.v4{background:#f3f4f6;color:#777}.ing{font-size:12px;color:#b45309;font-weight:700}
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:12px 20px;border-radius:8px;display:none;z-index:9;font-size:15px;box-shadow:0 4px 12px #0006}
 button{padding:8px 14px;border:0;border-radius:6px;font-weight:600;cursor:pointer;font-size:13px}.sv{background:#2e9e4f;color:#fff}.cp{background:#25d366;color:#fff}.new{background:#6366f1;color:#fff}
-.msg{font-size:12px;color:#2e9e4f}a{color:#0563c1}.done{opacity:.6}
+.next{outline:3px solid #6366f1}.nc{background:#f97316;color:#fff}#hint{font-size:11px;opacity:.8}.msg{font-size:12px;color:#2e9e4f}a{color:#0563c1}.done{opacity:.6}
 #modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:#0007;z-index:10;align-items:center;justify-content:center}
 #modal.show{display:flex}
 #modal-content{background:#fff;border-radius:12px;padding:20px;max-width:600px;width:90%;box-shadow:0 20px 25px #0002}
@@ -346,48 +591,71 @@ button{padding:8px 14px;border:0;border-radius:6px;font-weight:600;cursor:pointe
 .wa-opt-desc{font-size:12px;color:#555;margin-top:4px}
 </style><header><h1>CRM Slice Miami</h1>
 <select id="fz"><option value="">Todas las zonas</option></select><select id="fe"><option value="">Todos los estados</option></select>
-<input id="q" placeholder="Buscar por nombre..." size="26"><button class="rep" onclick="rep()">Reporte del día (Copiar para Sheets)</button><button class="new" onclick="showNewModal()">+ Nuevo Restaurante</button><select id="fo"><option value="">Origen: Todos</option><option value="279">Lista 279</option><option value="terr">Territorio Pizzerías</option><option value="manual">Manual</option></select><button class="rep" onclick="repT()">Reporte Territorio para Georel (Copiar Sheets)</button><span id="cnt"></span></header><div id="list"></div><div id="toast"></div>
-<div id="modal"><div id="modal-content"><h2>+ Nuevo Restaurante</h2><div class="modal-grid"><div class="full"><label>Nombre del restaurante *</label><input id="nm" placeholder="Ej: Pizzería San Miguel"></div><div><label>Teléfono *</label><input id="tel" placeholder="Ej: 305 123 4567"></div><div><label>Ciudad/ZIP</label><input id="dir" placeholder="Ej: Doral, FL 33172"></div><div><label>Contacto / Encargado</label><input id="contact" placeholder="Ej: Juan"></div><div><label>Mejor horario</label><input id="hrs" placeholder="Ej: 11am-2pm, 5pm-10pm"></div><div><label>Origen</label><select id="src"><option value="Manual">Manual</option><option value="Territorio Pizzerías">Territorio Pizzerías</option><option value="Lista 279 (Doral/Miami)">Lista 279</option></select></div><div class="full"><label>Notas iniciales</label><textarea id="note" placeholder="Ej: Recomendado por..."></textarea></div></div><div class="modal-btns"><button class="sv" onclick="createNew()">Crear</button><button class="bt" onclick="closeNewModal()">Cancelar</button></div></div></div>
+<input id="q" placeholder="Buscar por nombre..." size="26"><button class="rep" onclick="rep()">Reporte del día (Copiar para Sheets)</button><button class="new" onclick="showNewModal()">+ Nuevo Restaurante</button><select id="fo"><option value="">Origen: Todos</option></select><label style="font-size:13px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="fq" checked style="width:auto"> Cola de llamadas</label><button class="rep" onclick="repT()">Reporte Territorio para Georel (Copiar Sheets)</button><span id="cnt"></span><span id="hint">Ctrl+Enter guardar y siguiente · Alt+N no contestó + recado · Alt+↑/↓ moverse</span></header><div id="list"></div><div id="toast"></div>
+<div id="modal"><div id="modal-content"><h2>+ Nuevo Restaurante</h2><div class="modal-grid"><div class="full"><label>Nombre del restaurante *</label><input id="nm" placeholder="Ej: Pizzería San Miguel"></div><div><label>Teléfono *</label><input id="tel" placeholder="Ej: 305 123 4567"></div><div><label>Ciudad/ZIP</label><input id="dir" placeholder="Ej: Doral, FL 33172"></div><div><label>Contacto / Encargado</label><input id="contact" placeholder="Ej: Juan"></div><div><label>Mejor horario</label><input id="hrs" placeholder="Ej: 11am-2pm, 5pm-10pm"></div><div><label>Origen</label><select id="src"><option value="Manual">Manual</option></select></div><div class="full"><label>Notas iniciales</label><textarea id="note" placeholder="Ej: Recomendado por..."></textarea></div></div><div class="modal-btns"><button class="sv" onclick="createNew()">Crear</button><button class="bt" onclick="closeNewModal()">Cancelar</button></div></div></div>
 <div id="wa-selector"><div><h3 style="margin:0 0 15px 0;font-size:16px">Selecciona mensaje de WhatsApp</h3><div class="wa-opt" onclick="sendWAMsg('ingles')"><div class="wa-opt-title">🇺🇸 Hablan solo inglés</div><div class="wa-opt-desc">Marca solo inglés, cambia estado a "Recado dejado"</div></div><div class="wa-opt" onclick="sendWAMsg('info')"><div class="wa-opt-title">📋 Pidieron info del servicio</div><div class="wa-opt-desc">Envía info personalizada del servicio de Slice</div></div><div style="text-align:right;margin-top:15px"><button class="bt" onclick="closeWASelector()">Cancelar</button></div></div></div>
 <script>
-let D=[],E=[],waLead=null;const $=id=>document.getElementById(id);
-const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let D=[],E=[],CFG={},waLead=null,waIdx=null;const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function showNewModal(){$('modal').classList.add('show');}
 function closeNewModal(){$('modal').classList.remove('show');['nm','tel','dir','contact','hrs','src','note'].forEach(id=>$(id).value='');$('src').value='Manual';}
-function showWASelector(leadId){waLead=leadId;$('wa-selector').classList.add('show');}
+function showWASelector(i){waLead=D[i].id;waIdx=i;$('wa-selector').classList.add('show');}
 function closeWASelector(){$('wa-selector').classList.remove('show');waLead=null;}
 async function createNew(){const n=$('nm').value.trim();const t=$('tel').value.trim();if(!n||!t){toast('⚠ Nombre y teléfono son obligatorios');return;}
  try{const r=await fetch('/api/leads/nuevo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nombre:n,telefono:t,direccion:$('dir').value.trim(),contacto:$('contact').value.trim(),horario:$('hrs').value.trim(),origen:$('src').value,notas:$('note').value.trim()})});
- if(!r.ok){const err=await r.text();console.error('Error HTTP '+r.status,err);toast('✖ Error '+r.status+': '+err);return;}const j=await r.json();if(j.ok){toast('✔ Restaurante creado: '+j.nombre);closeNewModal();load();}else{toast('✖ '+j.error);}}catch(e){console.error('Exception:',e);toast('✖ Excepción: '+e.message);}}
-async function sendWAMsg(opt){if(!waLead){toast('Error: lead no encontrado');return;}
+ if(!r.ok){let er='';try{er=(await r.json()).error}catch(_){}toast('✖ '+(er||'Error '+r.status));return;}const j=await r.json();if(j.ok){toast('✔ Restaurante creado: '+j.nombre);closeNewModal();load();}else{toast('✖ '+j.error);}}catch(e){console.error('Exception:',e);toast('✖ Excepción: '+e.message);}}
+async function sendWAMsg(opt){if(!waLead){toast('Error: lead no encontrado');return;}const wi=waIdx;
  const r=await fetch('/api/whatsapp_opcion',{method:'POST',body:JSON.stringify({id:waLead,opcion:opt})});
  if(!r.ok){const j=await r.json();toast('✖ '+((j&&j.error)||'Error '+r.status));closeWASelector();return;}const j=await r.json();if(!j.ok){toast('✖ '+j.error);closeWASelector();return;}
  closeWASelector();const p='+'+j.phone;const msg=j.msg;let left=false;const f=()=>left=true;window.addEventListener('blur',f,{once:true});
  location.href='whatsapp://send?phone='+j.phone+'&text='+encodeURIComponent(msg);
  setTimeout(()=>{window.removeEventListener('blur',f);if(!left)window.open('https://wa.me/'+j.phone+'?text='+encodeURIComponent(msg),'_blank');},2000);
- const y=window.scrollY;load();window.scrollTo(0,y);toast('✔ Mensaje WhatsApp enviado');}
-async function load(){const r=await (await fetch('/api/leads')).json();D=r.leads;E=r.estados;
- [...new Set(D.map(x=>x.zona))].forEach(z=>$('fz').add(new Option(z,z)));E.forEach(e=>$('fe').add(new Option(e,e)));render();}
-function render(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCase();
- const o=$('fo').value;const L=D.filter(x=>{const isMan=x.origen==='Manual';const isTerr=x.origen==='Territorio Pizzerías';const is279=(x.origen||'').includes('279');
- return(!o||(o=='manual'&&isMan)||(o=='terr'&&isTerr)||(o=='279'&&is279))&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q));});
- if(o=='terr'||!o)L.sort((a,b)=>(+(a.origen=='Territorio Pizzerías')-+(b.origen=='Territorio Pizzerías'))||(a.origen=='Territorio Pizzerías'?nivel(a)-nivel(b):0));
- $('cnt').textContent=L.length+' de '+D.length+' leads';
- $('list').innerHTML=L.map(x=>{const i=D.indexOf(x),c=x.zona[0];const telDigits=''.concat(...(x.tel||'').match(/\d/g)||[]);const tel11=(telDigits.length==10?'1':'')+telDigits;return `<div class="card z${c} ${['No interesa','Número malo'].includes(x.estado)?'done':''}" id="c${i}">
- <div class="top"><span class="nm">${esc(x.nombre)}</span>${x.origen=='Territorio Pizzerías'?'<span class="bt">TERRITORIO PIZZERÍAS</span>':x.origen==='Manual'?'<span class="bt" style="background:#6366f1">MANUAL</span>':'<span class="sc">'+x.score+'</span><span class="b279">LISTA 279</span>'}${x.es_dup=='si'?'<span class="bd" title="'+esc(x.dup_nota)+'">DUPLICADO · ya en Lista 279'+(x.dup_con_nombre?': '+esc(x.dup_con_nombre):'')+'</span>':''}${x.tambien_terr?'<span class="bd">También en MI TERRITORIO: '+esc(x.tambien_terr)+'</span>':''}<span class="zt">${esc(x.zona)}</span>${x.solo_ingles=='si'?'<span class="ing">SOLO INGLÉS</span>':''}</div>
+ const x=D[wi];if(x){x.estado=j.estado||x.estado;if(opt=='ingles')x.solo_ingles='si';x.updated_at=j.updated_at||Date.now()/1000;const c=$('c'+wi);if(c){c.querySelector('[data-k=estado]').value=x.estado;const ck=c.querySelector('[data-k=solo_ingles]');if(ck)ck.checked=x.solo_ingles=='si';}}toast('✔ WhatsApp abierto');}
+const PRIO={alta:0,media:1,baja:2};
+const MALOSQ=['No interesa','Número malo'];
+function safeUrl(u){u=String(u||'').trim();if(!u)return'';if(/^https?:\/\//i.test(u))return u;if(/^[a-z][a-z0-9+.-]*:/i.test(u))return'';return /^[\w-]+(\.[\w-]+)+/.test(u)?'https://'+u:'';}
+function fillSel(id,first,vals){const s=$(id),cur=s.value;s.innerHTML='';s.add(new Option(first,''));vals.forEach(v=>s.add(new Option(v,v)));if(vals.includes(cur))s.value=cur;}
+async function load(){const r=await fetch('/api/leads');if(r.status==401){location.href='/';return;}if(!r.ok){toast('✖ No se pudo cargar ('+r.status+')');return;}
+ const R=await r.json();D=R.leads;E=R.estados;CFG=R.config||{};
+ fillSel('fz','Todas las zonas',[...new Set(D.map(x=>x.zona))].sort());fillSel('fe','Todos los estados',E);
+ fillSel('fo','Origen: Todos',[...new Set(D.map(x=>x.origen).filter(Boolean))].sort());
+ const src=$('src');src.innerHTML='';(CFG.origenes||['Manual']).forEach(v=>src.add(new Option(v,v)));render();}
+function badge(x){if(x.origen=='Territorio Pizzerías')return '<span class="bt">TERRITORIO PIZZERÍAS</span>';
+ if((x.origen||'').includes('279'))return '<span class="sc">'+esc(x.score)+'</span><span class="b279">LISTA 279</span>';
+ if(x.origen==='Manual')return '<span class="bt" style="background:#6366f1">MANUAL</span>';
+ return '<span class="bt" style="background:#0d9488">'+esc(String(x.origen||'').toUpperCase())+'</span>';}
+function visibles(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCase(),o=$('fo').value,qq=$('fq').checked,T='Territorio Pizzerías';
+ const L=D.filter(x=>(!o||x.origen===o)&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q))&&!(qq&&!e&&MALOSQ.includes(x.estado)));
+ if(qq){const er=s=>({'Por llamar':0,'No contestó':1,'Recado dejado':2}[s]??3);
+  L.sort((a,b)=>(a.zona||'').localeCompare(b.zona||'')||((PRIO[a.prioridad]??3)-(PRIO[b.prioridad]??3))||((b.score||0)-(a.score||0))||(a.origen==T&&b.origen==T?nivel(a)-nivel(b):0)||(er(a.estado)-er(b.estado))||a.nombre.localeCompare(b.nombre));}
+ else if(o==T||!o)L.sort((a,b)=>(+(a.origen==T)-+(b.origen==T))||(a.origen==T?nivel(a)-nivel(b):0));
+ return L;}
+function render(){const L=visibles(),qq=$('fq').checked;
+ $('cnt').textContent=L.length+' de '+D.length+' leads'+(qq?' · cola activa':'');
+ $('list').innerHTML=L.map((x,k)=>{const i=D.indexOf(x),c=(x.zona||'?')[0];const telDigits=(x.tel||'').replace(/\D/g,'');const tel11=(telDigits.length==10?'1':'')+telDigits;const web=safeUrl(x.web);
+ return `<div class="card z${c} ${MALOSQ.includes(x.estado)?'done':''} ${k==0&&qq?'next':''}" id="c${i}">
+ <div class="top"><span class="nm">${esc(x.nombre)}</span>${badge(x)}${x.es_dup=='si'?'<span class="bd" title="'+esc(x.dup_nota)+'">DUPLICADO'+(x.dup_con_nombre?' · ya en Lista 279: '+esc(x.dup_con_nombre):'')+'</span>':''}${x.tambien_terr?'<span class="bd">También en MI TERRITORIO: '+esc(x.tambien_terr)+'</span>':''}<span class="zt">${esc(x.zona)}</span>${x.solo_ingles=='si'?'<span class="ing">SOLO INGLÉS</span>':''}</div>
  <div style="font-size:16px;font-weight:700;color:#0a5;margin:6px 0">${esc(x.tel)||'SIN TELÉFONO'}</div>
  ${x.origen=='Territorio Pizzerías'||x.contacto||x.horario||x.fecha_cita?visita(x):''}
- <div class="meta">${esc(x.dir)} · ⭐${esc(x.rating)} (${esc(x.resenas)}) · ${esc(x.notas_lead)}${x.web?' · <a target=_blank href="'+esc(x.web)+'">web</a>':''}${x.ig?' · IG '+esc(x.ig):''} · <a target=_blank href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(x.nombre+' '+x.dir)}">mapa</a></div>
+ <div class="meta">${esc(x.dir)}${x.rating?' · ⭐'+esc(x.rating)+' ('+esc(x.resenas)+')':''} · ${esc(x.notas_lead)}${web?' · <a target=_blank rel="noopener noreferrer" href="'+esc(web)+'">web</a>':''}${x.ig?' · IG '+esc(x.ig):''} · <a target=_blank rel="noopener noreferrer" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(x.nombre+' '+(x.dir||''))}">mapa</a></div>
  <div class="grid"><div><label>Estado</label><select data-k=estado>${E.map(s=>`<option ${s==x.estado?'selected':''}>${s}</option>`).join('')}</select></div>
  <div><label>Contacto / encargado</label><input data-k=contacto value="${esc(x.contacto)}"></div>
  <div><label>Mejor horario</label><input data-k=horario value="${esc(x.horario)}"></div>
  <div><label>Fecha cita Georel</label><input data-k=fecha_cita value="${esc(x.fecha_cita)}" placeholder="ej. Mar 3 pm"><input type="datetime-local" title="Elegir fecha y hora exacta" onchange="pick(${i},this)" style="margin-top:4px"></div>
  <div><label>Idioma</label><label style="font-size:13px;color:#111"><input type="checkbox" style="width:auto" data-k=solo_ingles ${x.solo_ingles=='si'?'checked':''}> Solo en inglés</label></div>
  <div class="n"><label>Notas de llamada</label><textarea data-k=notas>${esc(x.notas)}</textarea></div></div>
- <div class="btns"><button class="sv" onclick="sv(${i})">Guardar</button><button class="cp" onclick="cp(${i})">Copiar ficha</button>${x.tel?`<button class="call" onclick="location.href='tel:+${tel11}'">📞 Llamar</button><button class="sms" onclick="location.href='sms:+${tel11}?body=${encodeURIComponent('Hola! Contacto de Slice Miami.')}'">💬 SMS</button>`:''}<button class="wa" onclick="showWASelector('${esc(x.id)}')">WhatsApp</button><button class="cal" onclick="cal(${i})">Agregar al Calendar</button><span class="msg" id="m${i}"></span></div></div>`;}).join('');}
+ <div class="btns"><button class="sv" onclick="sv(${i})">Guardar</button><button class="nc" title="Alt+N" onclick="nc(${i},true)">📵 No contestó + recado</button><button class="cp" onclick="cp(${i})">Copiar ficha</button>${x.tel?`<button class="call" onclick="location.href='tel:+${tel11}'">📞 Llamar</button><button class="sms" onclick="location.href='sms:+${tel11}?body=${encodeURIComponent('Hola! Contacto de Slice Miami.')}'">💬 SMS</button>`:''}<button class="wa" onclick="showWASelector(${i})">WhatsApp</button><button class="cal" onclick="cal(${i})">Agregar al Calendar</button><span class="msg" id="m${i}"></span></div></div>`;}).join('');}
 function vals(i){const x=D[i];document.querySelectorAll('#c'+i+' [data-k]').forEach(el=>x[el.dataset.k]=el.type=='checkbox'?(el.checked?'si':'no'):el.value);return x;}
-async function sv(i){const x=vals(i);const r=await fetch('/api/save',{method:'POST',body:JSON.stringify({id:x.id,estado:x.estado,contacto:x.contacto,horario:x.horario,fecha_cita:x.fecha_cita,notas:x.notas,solo_ingles:x.solo_ingles})});
- if(r.ok){x.updated_at=Date.now()/1000;$('m'+i).textContent='✔ Guardado';$('m'+i).style.color='#2e9e4f';}else{const j=await r.json();$('m'+i).textContent='✖ '+((j&&j.error)||'Error '+r.status);$('m'+i).style.color='#c00';}setTimeout(()=>$('m'+i).textContent='',2500);}
+async function sv(i,adv){const x=vals(i);
+ try{const r=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:x.id,estado:x.estado,contacto:x.contacto,horario:x.horario,fecha_cita:x.fecha_cita,notas:x.notas,solo_ingles:x.solo_ingles})});
+  const j=await r.json().catch(()=>({}));
+  if(r.ok&&j.ok!==false){x.updated_at=j.updated_at||Date.now()/1000;flash(i,'✔ Guardado',true);$('c'+i).classList.toggle('done',MALOSQ.includes(x.estado));if(adv)goNext(i);return true;}
+  flash(i,'✖ '+(j.error||'Error '+r.status),false);}catch(e){flash(i,'✖ Sin conexión',false);}return false;}
+function nc(i,adv){const c=$('c'+i);if(!c)return;const t=new Date();const st=p2(t.getMonth()+1)+'/'+p2(t.getDate())+' '+p2(t.getHours())+':'+p2(t.getMinutes());
+ c.querySelector('[data-k=estado]').value='Recado dejado';const ta=c.querySelector('[data-k=notas]');ta.value=(ta.value.trim()?ta.value.trim()+'\n':'')+st+' No contestó, recado dejado';return sv(i,adv);}
+function cardIdx(){return [...document.querySelectorAll('#list .card')].map(c=>+c.id.slice(1));}
+function goNext(i,dir){const v=cardIdx(),k=v.indexOf(i),n=v[k+(dir||1)];if(n==null){toast(dir<0?'Inicio de la cola':'Fin de la cola');return;}
+ const c=$('c'+n);c.scrollIntoView({block:'center',behavior:'smooth'});const s=c.querySelector('[data-k=estado]');if(s)s.focus({preventScroll:true});}
 async function cp(i){const x=vals(i);const t=[`*${x.nombre}*`,`📞 ${x.tel||'sin teléfono'}`,`📍 ${x.dir}`,`⭐ ${x.rating} (${x.resenas} reseñas)`,
  x.web?`🌐 ${x.web}`:'🌐 sin sitio web propio',x.ig?`📸 ${x.ig}`:'',x.contacto?`👤 Encargado: ${x.contacto}`:'',x.horario?`🕒 Mejor horario: ${x.horario}`:'',
  x.fecha_cita?`📅 Cita Georel: ${x.fecha_cita}`:'',x.solo_ingles=='si'?'🇺🇸 Solo inglés: SÍ (WhatsApp inglés enviado)':'',`Estado: ${x.estado}`,x.notas?`📝 ${x.notas}`:'',`🗺️ ${x.maps}`].filter(Boolean).join('\n');
@@ -423,7 +691,7 @@ function cal(i){const x=vals(i);let c=parseCita(x.fecha_cita),note='';
  else if(!c.exact)note=' (sin hora exacta: 10:00, ajústala en Calendar)';
  const end=new Date(c.start.getTime()+30*60000);
  const det=[`Teléfono: ${x.tel||'-'}`,x.contacto?`Contacto/encargado: ${x.contacto}`:'',x.solo_ingles=='si'?'Idioma: SOLO INGLÉS':'',x.notas?`Notas de la llamada: ${x.notas}`:''].filter(Boolean).join('\n');
- const q=new URLSearchParams({action:'TEMPLATE',text:'Visita Slice - '+x.nombre,dates:fdt(c.start)+'/'+fdt(end),ctz:'America/New_York',location:x.dir||'',details:det,add:'georel@slice.com',authuser:'luiscastillo7@gmail.com'});
+ const q=new URLSearchParams({action:'TEMPLATE',text:'Visita Slice - '+x.nombre,dates:fdt(c.start)+'/'+fdt(end),ctz:'America/New_York',location:x.dir||'',details:det,add:'georel@slice.com',authuser:(CFG.calendar_authuser||'')});
  window.open('https://calendar.google.com/calendar/render?'+q.toString(),'_blank');if(note)flash(i,'Calendar abierto'+note,true);}
 const MALOS=['No interesa','Número malo'];
 function nivel(x){const cita=!!(x.fecha_cita&&x.fecha_cita.trim())||x.estado=='Cita Georel';
@@ -434,7 +702,7 @@ const NIV={1:'PRIORIDAD 1 · encargado + horario',2:'PRIORIDAD 2',3:'PRIORIDAD 3
 function visita(x){const n=nivel(x);if(x.origen!='Territorio Pizzerías'&&!(x.contacto||x.horario||x.fecha_cita))return '';
  return `<div class="vis v${n}">${x.origen=='Territorio Pizzerías'?'<b>'+NIV[n]+'</b> · ':''}👤 <b>${esc(x.contacto)||'sin encargado'}</b> · 🕒 <b>${esc(x.horario)||'sin horario'}</b> · 📅 <b>${esc(x.fecha_cita)||'sin cita (elige fecha y hora abajo)'}</b></div>`;}
 function pick(i,el){if(!el.value)return;const t=el.value.replace('T',' ');document.querySelector('#c'+i+' [data-k=fecha_cita]').value=t;flash(i,'Fecha puesta: '+t+' · pulsa Guardar y luego Agregar al Calendar',true);}
-const ORIGEN_RPT={'Lista 279':x=>(x.origen||'').includes('279'),'Territorio Pizzerías':x=>x.origen=='Territorio Pizzerías',Manual:x=>x.origen==='Manual'};
+const lbl=o=>(o||'').includes('279')?'Lista 279':(o||'');
 function ultimaGestion(x){if(x.origen!='Territorio Pizzerías')return {f:x.updated_at?fmtFecha(x.updated_at):'',n:x.notas};
  if(Array.isArray(x.historial)&&x.historial.length){const h=x.historial[x.historial.length-1];return {f:h.fecha||h.date||'',n:h.nota||h.notas||h.texto||''};}
  const ls=String(x.notas||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
@@ -442,15 +710,15 @@ function ultimaGestion(x){if(x.origen!='Territorio Pizzerías')return {f:x.updat
 function fmtFecha(ts){const d=new Date(ts*1000);return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate())+' '+p2(d.getHours())+':'+p2(d.getMinutes());}
 function filtradosActivos(){const z=$('fz').value,e=$('fe').value,q=$('q').value.toLowerCase(),o=$('fo').value;
  return D.filter(x=>{const virgen=x.estado=='Por llamar'&&!x.updated_at&&!String(x.notas||'').trim();
- return(!o||(o=='manual'&&x.origen==='Manual')||(o=='terr'&&x.origen=='Territorio Pizzerías')||(o=='279'&&(x.origen||'').includes('279')))&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q))&&(e||!virgen);});}
+ return(!o||x.origen===o)&&(!z||x.zona==z)&&(!e||x.estado==e)&&(!q||x.nombre.toLowerCase().includes(q))&&(e||!virgen);});}
 async function repT(){const L=filtradosActivos().sort((a,b)=>(a.origen||'').localeCompare(b.origen||'')||(b.updated_at||0)-(a.updated_at||0));
  if(!L.length){toast('No hay leads que coincidan con los filtros activos (0 copiados).');return;}
- const etiqueta=x=>Object.keys(ORIGEN_RPT).find(k=>ORIGEN_RPT[k](x));
+ const etiqueta=x=>lbl(x.origen);
  const rows=L.map(x=>{const u=ultimaGestion(x);return [etiqueta(x),x.nombre,x.tel,[x.dir,x.zona].filter(Boolean).join(' / '),x.estado,x.contacto,x.horario,x.fecha_cita,u.f,u.n].map(cl).join('\t');});
  const txt=['Origen','Restaurante','Teléfono','Dirección / Zona','Estado','Contacto / Encargado','Mejor Horario','Fecha Cita Georel','Fecha Último Contacto','Última Nota / Gestión'].join('\t')+'\n'+rows.join('\n');
  try{await navigator.clipboard.writeText(txt)}catch(e){const t=document.createElement('textarea');t.value=txt;document.body.append(t);t.select();document.execCommand('copy');t.remove();}
- const c=k=>L.filter(ORIGEN_RPT[k]).length;
- toast('✔ '+L.length+' copiados · Lista 279: '+c('Lista 279')+' · Territorio Pizzerías: '+c('Territorio Pizzerías')+' · Manual: '+c('Manual')+'. Pega con Ctrl+V en Google Sheets.');}
+ const cnt={};L.forEach(x=>{const k=lbl(x.origen);cnt[k]=(cnt[k]||0)+1;});
+ toast('✔ '+L.length+' copiados · '+Object.entries(cnt).map(([k,v])=>k+': '+v).join(' · ')+'. Pega con Ctrl+V en Google Sheets.');}
 const cl=s=>String(s==null?'':s).replace(/[\t\r\n]+/g,' ').replace(/"/g,"'").trim();
 async function rep(){const t0=new Date();t0.setHours(0,0,0,0);const a=t0.getTime(),b=a+864e5;
  const L=D.filter(x=>x.updated_at&&x.updated_at*1000>=a&&x.updated_at*1000<b);
@@ -460,5 +728,11 @@ async function rep(){const t0=new Date();t0.setHours(0,0,0,0);const a=t0.getTime
   x.nombre,x.zona,x.tel,x.dir,x.estado,x.solo_ingles=='si'?'Sí':'No',x.contacto,x.horario,x.fecha_cita,x.notas].map(cl).join('\t');}).join('\n');
  try{await navigator.clipboard.writeText(rows)}catch(e){const t=document.createElement('textarea');t.value=rows;document.body.append(t);t.select();document.execCommand('copy');t.remove();}
  toast('✔ '+L.length+' lead(s) de hoy copiados al portapapeles. Pega con Ctrl+V en Google Sheets.');}
-['fz','fe','fo'].forEach(k=>$(k).onchange=render);$('q').oninput=render;load();
+['fz','fe','fo','fq'].forEach(k=>$(k).onchange=render);$('q').oninput=render;
+document.addEventListener('keydown',e=>{const f=document.activeElement,c=f&&f.closest?f.closest('.card'):null;const i=c?+c.id.slice(1):cardIdx()[0];if(i==null)return;
+ if(e.ctrlKey&&e.key==='Enter'){e.preventDefault();sv(i,true);}
+ else if(e.altKey&&(e.key==='n'||e.key==='N')){e.preventDefault();nc(i,true);}
+ else if(e.altKey&&e.key==='ArrowDown'){e.preventDefault();goNext(i,1);}
+ else if(e.altKey&&e.key==='ArrowUp'){e.preventDefault();goNext(i,-1);}});
+load();
 </script></html>"""

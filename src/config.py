@@ -7,9 +7,9 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 load_dotenv(ROOT / ".env.local", override=True)
 
-INPUT_FILE = ROOT / "data" / "restaurants_input.txt"
+INPUT_FILE = Path(os.getenv("SLICE_INPUT_FILE") or ROOT / "data" / "restaurants_input.txt")
 OUTPUT_DIR = ROOT / "output"
-DB_PATH = ROOT / "state.db"
+DB_PATH = Path(os.getenv("SLICE_DB_PATH") or ROOT / "state.db")   # override p.ej. state_taquerias.db para no tocar state.db
 BROWSER_PROFILE = ROOT / ".browser_profile"   # perfil aislado, en .gitignore
 
 SEARCH_SUFFIX = os.getenv("SEARCH_SUFFIX", "Miami FL")

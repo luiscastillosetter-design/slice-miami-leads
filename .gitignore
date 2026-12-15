@@ -16,3 +16,8 @@ node_modules/
 
 .vercel
 .env*
+state_*.db
+data/*.xlsx
+data/taquerias_input.txt
+data/taquerias_clean.csv
+data/*.json.bak

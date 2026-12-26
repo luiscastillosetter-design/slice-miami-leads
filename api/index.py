@@ -26,6 +26,11 @@ from urllib.parse import quote, parse_qs
 
 from supabase import create_client
 
+try:
+    import webs_telotengo  # apartado Webs Telotengo (/webs)
+except ImportError:
+    from api import webs_telotengo
+
 log = logging.getLogger("crm")
 logging.basicConfig(level=logging.INFO)
 
@@ -461,13 +466,13 @@ class handler(BaseHTTPRequestHandler):
             return True
         return re.sub(r"^https?://", "", o).split("/")[0] == (self.headers.get("Host") or "")
 
-    def _login_page(self, error="", code=None):
+    def _login_page(self, error="", code=None, nxt="/"):
         err_html = f'<p style="color:#c00;margin:0 0 10px">{error}</p>' if error else ""
         html = f"""<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>Acceso CRM Slice Miami</title>
         <body style="font-family:system-ui;background:#1f3864;height:100vh;margin:0;display:flex;align-items:center;justify-content:center">
-        <form method="POST" action="/api/login" style="background:#fff;padding:30px;border-radius:12px;width:280px;text-align:center">
-        <h2 style="margin:0 0 15px">CRM Slice Miami</h2>{err_html}
+        <form method="POST" action="/api/login{'?next=/webs' if nxt == '/webs' else ''}" style="background:#fff;padding:30px;border-radius:12px;width:280px;text-align:center">
+        <h2 style="margin:0 0 15px">{'Webs Telotengo' if nxt == '/webs' else 'CRM Slice Miami'}</h2>{err_html}
         <input name="pin" type="password" placeholder="PIN de acceso" autofocus style="width:100%;padding:10px;font-size:18px;text-align:center;border:1px solid #ccc;border-radius:6px;margin-bottom:12px">
         <button style="width:100%;padding:10px;background:#1f3864;color:#fff;border:0;border-radius:6px;font-size:15px;font-weight:700">Entrar</button>
         </form></body></html>"""
@@ -483,7 +488,19 @@ class handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             if not _is_authed(self.headers):
                 return self._login_page()
-            return self._send(PAGE, "text/html; charset=utf-8")
+            return self._send(CRM_PAGE, "text/html; charset=utf-8")
+        if path in ("/webs", "/webs/"):
+            if not _is_authed(self.headers):
+                return self._login_page(nxt="/webs")
+            return self._send(CRM_PAGE, "text/html; charset=utf-8")
+        if path == "/api/webs/prospectos":
+            if not _is_authed(self.headers):
+                return self._err("No autorizado", 401)
+            try:
+                return self._send(webs_telotengo.payload(_sb, CONFIG["cache_ttl"]))
+            except Exception:
+                log.exception("GET /api/webs/prospectos fallo")
+                return self._err("Error interno. Intenta de nuevo.", 500)
         if not _is_authed(self.headers):
             return self._err("No autorizado", 401)
         if path == "/api/leads":
@@ -510,9 +527,12 @@ class handler(BaseHTTPRequestHandler):
 
         if path == "/api/login":
             ip = self._ip()
+            nxt = "/webs" if "next=/webs" in self.path else "/"
             if _locked(ip):
-                return self._login_page("Demasiados intentos. Espera 15 minutos.", 429)
-            pin = (parse_qs(body.decode("utf-8", "ignore")).get("pin") or [""])[0]
+                return self._login_page("Demasiados intentos. Espera 15 minutos.", 429, nxt)
+            qs = parse_qs(body.decode("utf-8", "ignore"))
+            pin = (qs.get("pin") or [""])[0]
+            nxt = "/webs" if (qs.get("next") or [""])[0] == "/webs" or "next=/webs" in self.path else "/"
             if hmac.compare_digest(pin.encode(), _pin_secret().encode()):
                 _FAILS.pop(ip, None)
                 cookie = SimpleCookie()
@@ -523,19 +543,20 @@ class handler(BaseHTTPRequestHandler):
                 cookie[COOKIE_NAME]["samesite"] = "Lax"
                 if os.environ.get("CRM_COOKIE_INSECURE") != "1":
                     cookie[COOKIE_NAME]["secure"] = True
+                nxt = (parse_qs(self.path.split("?", 1)[1]).get("next") or [""])[0] if "?" in self.path else ""
                 self.send_response(302)
-                self.send_header("Location", "/")
+                self.send_header("Location", "/webs" if nxt == "/webs" else "/")
                 self.send_header("Set-Cookie", cookie[COOKIE_NAME].OutputString())
                 self.end_headers()
                 return
             _fail(ip)
             log.warning("login fallido desde %s", ip)
             time.sleep(0.6)
-            return self._login_page("PIN incorrecto")
+            return self._login_page("PIN incorrecto", nxt=nxt)
 
         if not _is_authed(self.headers):
             return self._err("No autorizado", 401)
-        if path not in ("/api/save", "/api/whatsapp", "/api/leads/nuevo", "/api/whatsapp_opcion"):
+        if path not in ("/api/save", "/api/whatsapp", "/api/leads/nuevo", "/api/whatsapp_opcion", "/api/webs/save", "/api/webs/nuevo"):
             return self._err("No encontrado", 404)
         try:
             try:
@@ -543,7 +564,11 @@ class handler(BaseHTTPRequestHandler):
                 assert isinstance(d, dict)
             except Exception:
                 raise UserError("Solicitud inválida")
-            if path == "/api/whatsapp":
+            if path == "/api/webs/save":
+                result = webs_telotengo.save(_sb, d, UserError)
+            elif path == "/api/webs/nuevo":
+                result = webs_telotengo.crear(_sb, d, UserError, CONFIG["cache_ttl"])
+            elif path == "/api/whatsapp":
                 result = whatsapp_opcion(_text(d.get("id"), 200), "ingles")
             elif path == "/api/leads/nuevo":
                 result = nuevo_lead_manual(d)
@@ -590,9 +615,9 @@ button{padding:8px 14px;border:0;border-radius:6px;font-weight:600;cursor:pointe
 .wa-opt:hover{background:#e0e0e0}
 .wa-opt-title{font-weight:700;font-size:14px}
 .wa-opt-desc{font-size:12px;color:#555;margin-top:4px}
-</style><header><h1>CRM Slice Miami</h1>
+""" + webs_telotengo.EMBED_CSS + r"""</style>""" + webs_telotengo.TYPEBAR + r"""<header><h1>CRM Slice Miami</h1>
 <select id="fz"><option value="">Todas las zonas</option></select><select id="fe"><option value="">Todos los estados</option></select>
-<input id="q" placeholder="Buscar por nombre..." size="26"><button class="rep" onclick="rep()">Reporte del día (Copiar para Sheets)</button><button class="new" onclick="showNewModal()">+ Nuevo Restaurante</button><select id="fo"><option value="">Origen: Todos</option></select><label style="font-size:13px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="fq" checked style="width:auto"> Cola de llamadas</label><button class="rep" onclick="repT()">Reporte Territorio para Georel (Copiar Sheets)</button><span id="cnt"></span><span id="hint">Ctrl+Enter guardar y siguiente · Alt+N no contestó + recado · Alt+↑/↓ moverse</span></header><div id="list"></div><div id="toast"></div>
+<input id="q" placeholder="Buscar por nombre..." size="26"><button class="rep" onclick="rep()">Reporte del día (Copiar para Sheets)</button><button class="new" onclick="abrirAgregar()">+ Agregar nuevo</button><select id="fo"><option value="">Origen: Todos</option></select><label style="font-size:13px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="fq" checked style="width:auto"> Cola de llamadas</label><button class="rep" onclick="repT()">Reporte Territorio para Georel (Copiar Sheets)</button><span id="cnt"></span><span id="hint">Ctrl+Enter guardar y siguiente · Alt+N no contestó + recado · Alt+↑/↓ moverse</span></header><div id="list"></div><div id="toast"></div>
 <div id="modal"><div id="modal-content"><h2>+ Nuevo Restaurante</h2><div class="modal-grid"><div class="full"><label>Nombre del restaurante *</label><input id="nm" placeholder="Ej: Pizzería San Miguel"></div><div><label>Teléfono *</label><input id="tel" placeholder="Ej: 305 123 4567"></div><div><label>Ciudad/ZIP</label><input id="dir" placeholder="Ej: Doral, FL 33172"></div><div><label>Contacto / Encargado</label><input id="contact" placeholder="Ej: Juan"></div><div><label>Mejor horario</label><input id="hrs" placeholder="Ej: 11am-2pm, 5pm-10pm"></div><div><label>Origen</label><select id="src"><option value="Manual">Manual</option></select></div><div class="full"><label>Notas iniciales</label><textarea id="note" placeholder="Ej: Recomendado por..."></textarea></div></div><div class="modal-btns"><button class="sv" onclick="createNew()">Crear</button><button class="bt" onclick="closeNewModal()">Cancelar</button></div></div></div>
 <div id="wa-selector"><div><h3 style="margin:0 0 15px 0;font-size:16px">Selecciona mensaje de WhatsApp</h3><div class="wa-opt" onclick="sendWAMsg('ingles')"><div class="wa-opt-title">🇺🇸 Hablan solo inglés</div><div class="wa-opt-desc">Marca solo inglés, cambia estado a "Recado dejado"</div></div><div class="wa-opt" onclick="sendWAMsg('info')"><div class="wa-opt-title">📋 Pidieron info del servicio</div><div class="wa-opt-desc">Envía info personalizada del servicio de Slice</div></div><div style="text-align:right;margin-top:15px"><button class="bt" onclick="closeWASelector()">Cancelar</button></div></div></div>
 <script>
@@ -730,10 +755,13 @@ async function rep(){const t0=new Date();t0.setHours(0,0,0,0);const a=t0.getTime
  try{await navigator.clipboard.writeText(rows)}catch(e){const t=document.createElement('textarea');t.value=rows;document.body.append(t);t.select();document.execCommand('copy');t.remove();}
  toast('✔ '+L.length+' lead(s) de hoy copiados al portapapeles. Pega con Ctrl+V en Google Sheets.');}
 ['fz','fe','fo','fq'].forEach(k=>$(k).onchange=render);$('q').oninput=render;
-document.addEventListener('keydown',e=>{const f=document.activeElement,c=f&&f.closest?f.closest('.card'):null;const i=c?+c.id.slice(1):cardIdx()[0];if(i==null)return;
+document.addEventListener('keydown',e=>{if(document.body.classList.contains('webs-on'))return;const f=document.activeElement,c=f&&f.closest?f.closest('.card'):null;const i=c?+c.id.slice(1):cardIdx()[0];if(i==null)return;
  if(e.ctrlKey&&e.key==='Enter'){e.preventDefault();sv(i,true);}
  else if(e.altKey&&(e.key==='n'||e.key==='N')){e.preventDefault();nc(i,true);}
  else if(e.altKey&&e.key==='ArrowDown'){e.preventDefault();goNext(i,1);}
  else if(e.altKey&&e.key==='ArrowUp'){e.preventDefault();goNext(i,-1);}});
 load();
-</script></html>"""
+</script>""" + webs_telotengo.EMBED_HTML + "<script>" + webs_telotengo.EMBED_JS + r"""</script></html>"""
+
+CRM_PAGE = PAGE
+

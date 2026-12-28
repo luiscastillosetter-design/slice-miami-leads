@@ -282,7 +282,7 @@ EMBED_HTML = """<div id="tipoModal" style="display:none;position:fixed;inset:0;b
 <div class="full"><label>Negocio *</label><input id="wn_negocio" placeholder="Ej: Enyel's Remodeling"></div>
 <div><label>Teléfono *</label><input id="wn_telefono" placeholder="Ej: 786 337 5012"></div>
 <div><label>Contacto</label><input id="wn_contacto" placeholder="Ej: Juan"></div>
-<div><label>Rubro</label><input id="wn_rubro" placeholder="Ej: Remodelación, HVAC"></div>
+<div><label>Rubro</label><select id="wn_rubro"><option value="">-</option><option>HVAC</option><option>Remodelación</option><option>Electricidad</option><option>Plomería</option><option>Cercas</option><option>Handyman</option><option>Pintura</option><option>Oficinas de Taxes</option></select></div>
 <div><label>Zona</label><input id="wn_zona" placeholder="Ej: Kendall"></div>
 <div class="full"><label>Dirección</label><input id="wn_direccion"></div>
 <div><label>Estado web</label><select id="wn_estado_web"><option value="">-</option><option>Web rota</option><option>Solo redes</option><option>Sin web</option><option>Web débil</option><option>Web OK</option></select></div>
